@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ArchivedResource, ArchivedSnapshot, CapturedResource, CapturedSnapshot } from "./archive-types";
+import { ATTEMPTS_DIR, recordWrite } from "./attempts";
 import { snapshotFileName } from "./snapshot-file";
 
 /** The archive's shared resource store: one file per distinct resource body, named by its SHA-256. */
 const RESOURCES_DIR = "resources";
 
 /** Everything a capture run writes into an archive dir. */
-const ARCHIVE_ENTRIES = ["snapshots", RESOURCES_DIR, "design", "index.json", "preview-stats.json"];
+const ARCHIVE_ENTRIES = ["snapshots", RESOURCES_DIR, "design", "index.json", "preview-stats.json", ATTEMPTS_DIR];
 
 /**
  * Remove a previous run's output from `outDir`, so snapshots of since-deleted tests and resources nothing
@@ -46,26 +47,35 @@ function writeOnce(target: string, bytes: Buffer): void {
  * workers, and concurrent writers to one index would race. Returns the snapshot path written.
  *
  * `exclusive` fails instead of replacing a snapshot file already there: for a writer that cleared the
- * archive at the start of the run, an existing file means two tests produced the same id.
+ * archive at the start of the run, an existing file means two tests produced the same id. `testIds` records
+ * the file in the attempts record (`attempts.ts`) of each test that may have written it.
  */
-export function writeSnapshot(outDir: string, snapshot: CapturedSnapshot, options: { exclusive?: boolean } = {}): string {
+export function writeSnapshot(
+  outDir: string,
+  snapshot: CapturedSnapshot,
+  options: { exclusive?: boolean; testIds?: readonly string[] } = {},
+): string {
   const resources: Record<string, ArchivedResource> = {};
   for (const [url, resource] of Object.entries(snapshot.resources)) resources[url] = storeResource(outDir, resource);
   const archived: ArchivedSnapshot = { ...snapshot, resources };
   const dir = path.join(outDir, "snapshots");
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, snapshotFileName(snapshot.id));
+  const name = snapshotFileName(snapshot.id);
+  const file = path.join(dir, name);
+  const bytes = JSON.stringify(externalizeBaselineImage(outDir, archived));
+  if (options.exclusive && fs.existsSync(file)) throw duplicateId(snapshot.id);
+  for (const testId of options.testIds ?? []) recordWrite(outDir, testId, path.posix.join("snapshots", name), bytes);
   try {
-    fs.writeFileSync(file, JSON.stringify(externalizeBaselineImage(outDir, archived)), {
-      flag: options.exclusive ? "wx" : "w",
-    });
+    fs.writeFileSync(file, bytes, { flag: options.exclusive ? "wx" : "w" });
   } catch (error) {
-    if (options.exclusive && error instanceof Error && "code" in error && error.code === "EEXIST") {
-      throw new Error(`Two tests produced the snapshot id "${snapshot.id}"; give one of them another name.`);
-    }
+    if (options.exclusive && error instanceof Error && "code" in error && error.code === "EEXIST") throw duplicateId(snapshot.id);
     throw error;
   }
   return file;
+}
+
+function duplicateId(id: string): Error {
+  return new Error(`Two tests produced the snapshot id "${id}"; give one of them another name.`);
 }
 
 /**

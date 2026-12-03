@@ -240,8 +240,9 @@ or mask it.
 
 ## Capture the settled state, not the loading one
 
-The snapshot fires when the test ends (a failed test is snapshotted too, so a broken page shows up as a
-visual change rather than vanishing from the build), or the moment you `await takeSnapshot('name')`. The SDK
+The snapshot fires when the test ends (a failed test is snapshotted too: it shows in the build as a failed test
+with its error and a picture of the page, never as a change to accept), or the moment you `await
+takeSnapshot('name')`. The SDK
 waits for fonts, images and motion, but not for **data**: if the page is still showing a skeleton when the
 test ends, the skeleton is what's archived. Assert the **real content** before the capture, with an element
 that only exists once the data has rendered, and wait for everything the page loads, not only the part you

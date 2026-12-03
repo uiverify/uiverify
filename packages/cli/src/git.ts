@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PushFacts } from "./client";
 import { localPushForced, pushFactsFromCi } from "./push";
+import { RefusalError } from "./refusal";
 
 /**
  * Git metadata for a build. The parsing helpers are pure (unit-tested); `collectGitMeta` runs git +
@@ -68,13 +69,174 @@ export function parseParents(raw: string): string[] {
   return raw.split(/\s+/).filter(Boolean);
 }
 
+/** Why no branch could be named: nothing names one (`host-none` on a host whose `/docs` section says how it names
+ *  its branch);
+ *  a host names a branch but at another commit; the build is a tag build, which no branch value is safe for; or it
+ *  is a host's PR/MR build, which needs `BRANCH` and `PR_NUMBER` together (`BRANCH` alone would register its merge
+ *  tree as a branch build). */
+export type BranchRefusal = "none" | "host-none" | "mismatch" | "tag" | ChangeRequestRefusal;
+type ChangeRequestRefusal = "gitlab-mr" | "jenkins-change" | "buildkite-pr";
+
+/** What `branchFor` reads from the checkout. */
+export interface BranchGit {
+  /** The attached local branch, null on a detached HEAD. */
+  attached: string | null;
+  /** The checked-out commit (`git rev-parse HEAD`). */
+  head: string | null;
+}
+
+/** A CI host's own branch variable, read only on that host (`marker`) and only when the host shows the branch's
+ *  commit is the checked-out one, so a job that built other code than its branch names never registers on it. */
+interface CiBranchSource {
+  marker: string;
+  /** Whether a "none" refusal on this host links its `/docs` section. */
+  documented?: boolean;
+  /** Absent on a host whose branch variable the CLI doesn't read here, which still needs its tag builds told apart. */
+  branch?: (env: NodeJS.ProcessEnv, git: BranchGit) => CiBranch;
+  /** A tag build: its variables name no branch. */
+  tag: (env: NodeJS.ProcessEnv) => boolean;
+  /** The host's PR/MR build, which the CLI reads no PR number for. */
+  changeRequest?: { refusal: ChangeRequestRefusal; test: (env: NodeJS.ProcessEnv) => boolean };
+}
+
+/** A host row's answer: its branch, `"mismatch"` when it names a branch at a full sha other than the checkout, or
+ *  undefined when it names none. */
+type CiBranch = { branch: string } | "mismatch" | undefined;
+
+/** `branch` when the host's commit variable names the checkout. A missing or short value is no answer; `unresolved`
+ *  is a value the host sets before it resolves the ref, accepted without comparing. */
+function atCommit(branch: string | undefined, commit: string | undefined, head: string | null, unresolved?: string): CiBranch {
+  const name = named(branch);
+  if (!name || commit === undefined) return undefined;
+  if (commit === unresolved || (FULL_SHA.test(commit) && commit === head)) return { branch: name };
+  return FULL_SHA.test(commit) && head !== null ? "mismatch" : undefined;
+}
+
+/** The job name Jenkins' branch-api gives a multibranch branch job (`NameEncoder.encode`). */
+export function jenkinsJobName(branch: string): string {
+  if (branch === "") return "%00";
+  if (branch === ".") return "%2E";
+  if (branch === "..") return "%2E.";
+  return branch.replace(/[#%/?[\]\\]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+const CI_BRANCH_SOURCES: readonly CiBranchSource[] = [
+  {
+    marker: "GITHUB_ACTIONS",
+    branch: (env, git) => atCommit(env.GITHUB_REF?.match(/^refs\/heads\/(.+)$/)?.[1], env.GITHUB_SHA, git.head),
+    tag: (env) => Boolean(env.GITHUB_REF?.startsWith("refs/tags/")),
+  },
+  {
+    marker: "GITLAB_CI",
+    documented: true,
+    branch: (env, git) => atCommit(env.CI_COMMIT_REF_NAME, env.CI_COMMIT_SHA, git.head),
+    tag: (env) => Boolean(env.CI_COMMIT_TAG),
+    changeRequest: { refusal: "gitlab-mr", test: (env) => Boolean(env.CI_MERGE_REQUEST_IID) },
+  },
+  {
+    marker: "JENKINS_URL",
+    documented: true,
+    // A multibranch job's own `BRANCH_NAME`, not the git plugin's `GIT_BRANCH`, which describes what the plugin
+    // checked out (`origin/`-prefixed, `detached`, or the target of a "Merge before build"). Any job can carry a
+    // `BRANCH_NAME` build parameter; only a multibranch branch job is named after its branch.
+    branch: (env, git) =>
+      env.BRANCH_NAME !== undefined && env.JOB_BASE_NAME === jenkinsJobName(env.BRANCH_NAME)
+        ? atCommit(env.BRANCH_NAME, env.GIT_COMMIT, git.head)
+        : undefined,
+    tag: (env) => Boolean(env.TAG_NAME),
+    changeRequest: { refusal: "jenkins-change", test: (env) => Boolean(env.CHANGE_ID) },
+  },
+  {
+    marker: "BUILDKITE",
+    documented: true,
+    branch: (env, git) => atCommit(env.BUILDKITE_BRANCH, env.BUILDKITE_COMMIT, git.head, "HEAD"),
+    tag: (env) => Boolean(env.BUILDKITE_TAG),
+    changeRequest: {
+      refusal: "buildkite-pr",
+      test: (env) => Boolean(env.BUILDKITE_PULL_REQUEST) && env.BUILDKITE_PULL_REQUEST !== "false",
+    },
+  },
+  // Their tag builds name no branch, and the "none" line's "set BRANCH" would invite `BRANCH=main` on a release
+  // pipeline that auto-accepts.
+  { marker: "BITBUCKET_BUILD_NUMBER", tag: (env) => Boolean(env.BITBUCKET_TAG) },
+  { marker: "CIRCLECI", tag: (env) => Boolean(env.CIRCLE_TAG) },
+];
+
+/** Which refusal wins when several rows stop: the one whose fix is most specific. */
+const REFUSAL_RANK: Record<BranchRefusal, number> = {
+  none: 0,
+  "host-none": 0,
+  mismatch: 1,
+  tag: 2,
+  "gitlab-mr": 3,
+  "jenkins-change": 3,
+  "buildkite-pr": 3,
+};
+
+/** A branch name worth registering: the literal `HEAD` (what `git rev-parse --abbrev-ref HEAD` prints when detached)
+ *  is no answer. */
+function named(value: string | null | undefined): string | null {
+  return value && value !== "HEAD" ? value : null;
+}
+
 /**
- * Branch, preferring CI env over the git fallback: an explicit `BRANCH` override, then the head branch
- * each host's PR pipeline exposes (GitHub Actions `GITHUB_HEAD_REF`, Bitbucket Pipelines
- * `BITBUCKET_BRANCH`), then the local `git` branch — which a detached-HEAD CI checkout doesn't know.
+ * The branch a build registers on. First answer wins: an explicit `BRANCH`, the PR head branch GitHub Actions
+ * (`GITHUB_HEAD_REF`) or Bitbucket Pipelines (`BITBUCKET_BRANCH`) exposes, the attached local branch, and only on
+ * a detached checkout each CI host's own branch variable ({@link CI_BRANCH_SOURCES}). Never `HEAD`.
  */
-export function branchFromEnv(env: NodeJS.ProcessEnv, fallback: string): string {
-  return env.BRANCH || env.GITHUB_HEAD_REF || env.BITBUCKET_BRANCH || fallback;
+export function branchFor(
+  env: NodeJS.ProcessEnv,
+  git: BranchGit,
+): { branch: string } | { refused: BranchRefusal } {
+  const direct = named(env.BRANCH) ?? named(env.GITHUB_HEAD_REF) ?? named(env.BITBUCKET_BRANCH) ?? named(git.attached);
+  if (direct) return { branch: direct };
+  let refused: BranchRefusal = "none";
+  const stop = (reason: BranchRefusal) => {
+    if (REFUSAL_RANK[reason] > REFUSAL_RANK[refused]) refused = reason;
+  };
+  for (const source of CI_BRANCH_SOURCES) {
+    if (!env[source.marker]) continue;
+    if (source.documented && refused === "none") refused = "host-none";
+    if (source.changeRequest?.test(env)) {
+      stop(source.changeRequest.refusal);
+      continue;
+    }
+    if (source.tag(env)) {
+      stop("tag");
+      continue;
+    }
+    const answer = source.branch?.(env, git);
+    if (answer === "mismatch") stop("mismatch");
+    else if (answer) return answer;
+  }
+  return { refused };
+}
+
+const CHANGE_REQUEST_BUILD: Record<ChangeRequestRefusal, string> = {
+  "gitlab-mr": "GitLab merge request",
+  "jenkins-change": "Jenkins change request",
+  "buildkite-pr": "Buildkite pull request",
+};
+
+const HOST_PR_RECIPES_URL = "https://uiverify.ai/docs/cli-reference#pull-request-builds-on-gitlab-jenkins-and-buildkite";
+const OUTSIDE_ACTIONS_URL = "https://uiverify.ai/docs/cli-reference#how-do-i-run-uiverify-outside-github-actions";
+
+/** The line a run that can't name its branch stops with. */
+export function branchRefusalMessage(refused: BranchRefusal): string {
+  const lead = "can't tell which branch this build is for";
+  if (refused === "none" || refused === "host-none") {
+    const line = `${lead}: the checkout is a detached HEAD and nothing names a branch. Check out a branch, or set BRANCH to the branch name (and PR_NUMBER for a pull request build).`;
+    return refused === "none" ? line : `${line} See ${OUTSIDE_ACTIONS_URL}`;
+  }
+  // Copying the host's branch into BRANCH would register this other commit on it.
+  if (refused === "mismatch") {
+    return `${lead}: the CI names a branch, but the checkout is a different commit. Set BRANCH to the branch this commit belongs to (and PR_NUMBER for a pull request build).`;
+  }
+  // A guessed `BRANCH=main` with --auto-accept-changes still on would write main's baseline from a tag commit.
+  if (refused === "tag") {
+    return `${lead}: this is a tag build. Skip the upload on tag builds, or set BRANCH to the branch the tag was cut from and drop --auto-accept-changes.`;
+  }
+  return `${lead}: this is a ${CHANGE_REQUEST_BUILD[refused]} build. Set BRANCH and PR_NUMBER from its variables: ${HOST_PR_RECIPES_URL}`;
 }
 
 /**
@@ -592,9 +754,13 @@ function readJsonFile(file: string | undefined): unknown {
 export function collectGitMeta(cwd: string, env: NodeJS.ProcessEnv = process.env): GitMeta {
   const commitSha = env.COMMIT_SHA || git(["rev-parse", "HEAD"], cwd);
   const head = env.COMMIT_SHA ? gitOrNull(["rev-parse", "HEAD"], cwd) : commitSha;
-  const headBranch = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
+  const answer = branchFor(env, {
+    attached: git(["rev-parse", "--abbrev-ref", "HEAD"], cwd),
+    head,
+  });
+  if ("refused" in answer) throw new RefusalError(branchRefusalMessage(answer.refused), { stage: "git", errorClass: "no_branch" });
   const prNumber = prNumberFromEnv(env);
-  const branch = branchFromEnv(env, headBranch);
+  const { branch } = answer;
   const headParents = head === null ? [] : parseCommitParents(gitOrNull(["cat-file", "-p", head], cwd) ?? "");
   const readEvent = (): unknown => readJsonFile(env.GITHUB_EVENT_PATH);
   const push = pushFactsFromCi(env, { branch, commitSha, head }, readEvent, (before) => localPushForced(cwd, before, commitSha));

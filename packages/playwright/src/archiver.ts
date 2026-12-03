@@ -5,6 +5,7 @@ import {
   type CapturedSnapshot,
   type ArchivedSnapshotParams,
   stillAnimatingWarning,
+  type TestFailure,
   writeSnapshot,
 } from "@uiverify/archive-core";
 import { PAGE_HELPERS_GLOBAL } from "./page/protocol";
@@ -64,6 +65,8 @@ export interface ArchiverOptions {
   /** How many ms the test has left before its timeout, read at each capture; absent or infinite when it has
    *  no timeout. */
   timeLeft?: () => number;
+  /** The attempts record each snapshot is listed in. */
+  testId?: string;
 }
 
 /** What a snapshot call can set: the archive's own snapshot params, plus how the capture waits. */
@@ -120,7 +123,11 @@ export class PlaywrightArchiver {
    * the UI to the state you want checked (after your assertions). `name` distinguishes multiple snapshots
    * within one test; omit it for a test's single state.
    */
-  async capture(name = "", { waitForStableFrame = true, ...params }: SnapshotOptions = {}): Promise<string> {
+  async capture(
+    name = "",
+    { waitForStableFrame = true, ...params }: SnapshotOptions = {},
+    testFailure?: TestFailure,
+  ): Promise<string> {
     if (await this.settle(waitForStableFrame)) console.warn(stillAnimatingWarning(PRODUCER.name, this.snapshotId(name)));
 
     // Let outstanding resource bodies finish buffering (bounded), so late-loaded assets make the archive.
@@ -187,9 +194,10 @@ export class PlaywrightArchiver {
       ...(params.delayMs ? { params } : {}),
       producer: PRODUCER,
       ...(this.opts.sourcePath ? { sourcePath: this.opts.sourcePath } : {}),
+      ...(testFailure ? { testFailure } : {}),
     };
 
-    writeSnapshot(this.opts.outDir, snapshot);
+    writeSnapshot(this.opts.outDir, snapshot, this.opts.testId === undefined ? {} : { testIds: [this.opts.testId] });
     this.captureCount++;
     return id;
   }

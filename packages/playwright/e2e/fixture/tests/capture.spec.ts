@@ -20,3 +20,27 @@ test("expected to fail with its page closed", async ({ page }) => {
   await page.close();
   throw new Error("expected");
 });
+
+test("fails after a manual snapshot", async ({ page, uiVerify }) => {
+  await page.setContent("<h1>manual</h1>");
+  await uiVerify.snapshot("mid-test");
+  throw new Error("failed after its snapshot");
+});
+
+test("times out after a manual snapshot", async ({ page, uiVerify }) => {
+  test.setTimeout(2000);
+  await page.setContent("<h1>manual, then stuck</h1>");
+  await uiVerify.snapshot("mid-test");
+  await new Promise(() => {});
+});
+
+test("fails as expected", async ({ page }) => {
+  test.fail();
+  await page.setContent("<h1>expected failure</h1>");
+  throw new Error("expected");
+});
+
+test("passes though expected to fail", async ({ page }) => {
+  test.fail();
+  await page.setContent("<h1>unexpected pass</h1>");
+});

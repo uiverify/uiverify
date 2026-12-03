@@ -204,7 +204,8 @@ Then:
   ```
 
   The story id is in `storybook-static/index.json` (a target that matches nothing fails the check and
-  lists the valid ids). For a design with several frames (desktop and mobile stories), pass `--target`
+  lists the valid ids). A check that stops with "can't tell which branch" is on a detached HEAD: create a
+  branch (or, mid-rebase, set `BRANCH`) and rerun. For a design with several frames (desktop and mobile stories), pass `--target`
   once per story, or one glob over just that component (`'pages-profile--*'`). **Never `uiverify upload`
   the whole Storybook per round:** it re-renders every other story in the project (every button variant,
   every unrelated page) each time, so each round waits on renders that say nothing about the design. A

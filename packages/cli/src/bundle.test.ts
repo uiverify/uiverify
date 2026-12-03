@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { list } from "tar";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   bundleContentHash,
   createBundle,
+  failedTestCaptures,
+  failedTestsLine,
   finalizeArchiveIfNeeded,
   finalizeScreenshots,
   bundleGraph,
@@ -128,10 +131,113 @@ describe("finalizeArchiveIfNeeded", () => {
     expect(index.entries.b).not.toHaveProperty("baselineImage");
   });
 
+  /** Catches the zod schema stripping the marker, so a failed test's capture reached UI Verify as a change. */
+  it("lifts a failed test's marker into the manifest, stripped and capped", () => {
+    const message = `\u001b[31mexpected\u001b[39m\u0007 ${"x".repeat(5000)}`;
+    writeSnapshot("a.json", { id: "a", title: "t", name: "", dom: {}, resources: {}, testFailure: { message } });
+    writeSnapshot("b.json", { id: "b", title: "t", name: "", dom: {}, resources: {}, testFailure: {} });
+    writeSnapshot("c.json", { id: "c", title: "t", name: "", dom: {}, resources: {}, testFailure: "not an object" });
+
+    finalizeArchiveIfNeeded(dir);
+
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"));
+    expect(index.entries.a.testFailure.message).toMatch(/^expected x+$/);
+    expect(index.entries.a.testFailure.message).toHaveLength(4000);
+    expect(index.entries.b.testFailure).toEqual({ message: "The test failed." });
+    expect(index.entries.c).not.toHaveProperty("testFailure");
+  });
+
+  /** Catches the cap cutting an emoji in half, which leaves a lone surrogate in the manifest. */
+  it("caps a failed test's message without splitting a character", () => {
+    const message = `${"x".repeat(3999)}\u{1F600}`;
+    writeSnapshot("a.json", { id: "a", title: "t", name: "", dom: {}, resources: {}, testFailure: { message } });
+
+    finalizeArchiveIfNeeded(dir);
+
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"));
+    expect(index.entries.a.testFailure.message).toBe("x".repeat(3999));
+  });
+
+  /** Catches a failure kept only in the file's own marker: another project of the same spec writing the same
+   *  snapshot id after the failed test would upload it as an ordinary screenshot. */
+  it("lists a capture a failed attempt lists as a failed test, though its file carries no marker", () => {
+    writeSnapshot("a.json", { id: "a", title: "t", name: "", dom: {}, resources: {} });
+    fs.mkdirSync(path.join(dir, "attempts"));
+    const entry = { file: "snapshots/a.json", sha256: "0", failure: "\u001b[31mboom\u001b[39m" };
+    fs.writeFileSync(path.join(dir, "attempts", "1.json"), JSON.stringify({ v: 1, testId: "t", kept: [entry], current: null }));
+
+    finalizeArchiveIfNeeded(dir);
+
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"));
+    expect(index.entries.a.testFailure).toEqual({ message: "boom" });
+  });
+
+  /** Catches an attempt whose runner never gave a verdict (a crashed worker) being trusted as a pass. */
+  it("lists the captures of a test attempt that never got a verdict as failed tests", () => {
+    writeSnapshot("a.json", { id: "a", title: "t", name: "", dom: {}, resources: {} });
+    writeSnapshot("b.json", { id: "b", title: "t", name: "", dom: {}, resources: {} });
+    fs.mkdirSync(path.join(dir, "attempts"));
+    const record = (current: unknown, kept: unknown) => JSON.stringify({ v: 1, testId: "t", kept, current });
+    fs.writeFileSync(path.join(dir, "attempts", "1.json"), record([{ file: "snapshots/a.json", sha256: "0" }], []));
+    fs.writeFileSync(path.join(dir, "attempts", "2.json"), record(null, [{ file: "snapshots/b.json", sha256: "0" }]));
+
+    finalizeArchiveIfNeeded(dir);
+
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"));
+    expect(index.entries.a.testFailure).toEqual({ message: "The test did not finish." });
+    expect(index.entries.b).not.toHaveProperty("testFailure");
+  });
+
+  /** Catches the new fields changing what an older SDK's archive uploads. */
+  it("builds an older SDK's archive into the same manifest, byte for byte", () => {
+    const producer = { name: "@uiverify/playwright", version: "1.5.2" };
+    writeSnapshot("a-1.json", { id: "a", title: "t", name: "", dom: {}, resources: {}, producer, sourcePath: "a.spec.ts" });
+    writeSnapshot("b-2.json", { id: "b", title: "t", name: "n", dom: {}, resources: {}, baselineImage: "design/x.png" });
+
+    finalizeArchiveIfNeeded(dir);
+
+    expect(fs.readFileSync(path.join(dir, "index.json"), "utf8")).toBe(
+      JSON.stringify(
+        {
+          v: 1,
+          entries: {
+            a: { id: "a", type: "story", title: "t", name: "", snapshot: path.join("snapshots", "a-1.json"), sourcePath: "a.spec.ts" },
+            b: { id: "b", type: "story", title: "t", name: "n", snapshot: path.join("snapshots", "b-2.json"), baselineImage: "design/x.png" },
+          },
+          producer,
+        },
+        null,
+        2,
+      ),
+    );
+  });
+
   it("omits producer when the snapshots carry none (a pre-stamp SDK)", () => {
     writeSnapshot("a.json", { id: "a", title: "t", name: "", dom: {}, resources: {} });
     finalizeArchiveIfNeeded(dir);
     expect(JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8"))).not.toHaveProperty("producer");
+  });
+});
+
+describe("the captures of failed tests", () => {
+  it("are named in one line, by id", () => {
+    writeSnapshot("a.json", { id: "b > fails", title: "t", name: "", dom: {}, resources: {}, testFailure: { message: "m" } });
+    writeSnapshot("b.json", { id: "a > fails", title: "t", name: "", dom: {}, resources: {}, testFailure: { message: "m" } });
+    writeSnapshot("c.json", { id: "passes", title: "t", name: "", dom: {}, resources: {} });
+    finalizeArchiveIfNeeded(dir);
+
+    expect(failedTestsLine(failedTestCaptures(dir), "uiverify-archive")).toBe(
+      "2 captures come from failed tests: a > fails, b > fails. If a test was removed or not re-run, delete uiverify-archive and run your tests again.",
+    );
+    expect(failedTestsLine(["a"], "out")).toBe(
+      "1 capture comes from failed tests: a. If a test was removed or not re-run, delete out and run your tests again.",
+    );
+  });
+
+  it("print nothing when no capture comes from a failed test", () => {
+    writeSnapshot("c.json", { id: "passes", title: "t", name: "", dom: {}, resources: {} });
+    finalizeArchiveIfNeeded(dir);
+    expect(failedTestsLine(failedTestCaptures(dir), "uiverify-archive")).toBeNull();
   });
 });
 
@@ -335,6 +441,26 @@ describe("bundleContentHash", () => {
     const a = await hashOf(base);
     const b = await hashOf({ ...base, "assets/app.js": "console.log(2)" });
     expect(b).not.toBe(a);
+  });
+
+  /** Catches the SDKs' machine-local attempts records reaching the upload: they differ on every run, so
+   *  the same-commit rebuild skip would never match. */
+  it("leaves a capture archive's attempts records out of the upload and the hash", async () => {
+    const archive = { "snapshots/a.json": JSON.stringify({ id: "a", title: "t", name: "", dom: {}, resources: {} }) };
+    const a = await hashOf({ ...archive, "attempts/1.json": '{"v":1,"testId":"x","kept":[],"current":null}' });
+    const b = await hashOf({ ...archive, "attempts/1.json": '{"v":1,"testId":"y","kept":[],"current":null}' });
+    expect(b).toBe(a);
+    const staticDir = fs.mkdtempSync(path.join(dir, "archive-"));
+    fs.mkdirSync(path.join(staticDir, "attempts"));
+    fs.writeFileSync(path.join(staticDir, "attempts", "1.json"), "{}");
+    fs.mkdirSync(path.join(staticDir, "snapshots"));
+    fs.writeFileSync(path.join(staticDir, "snapshots", "a.json"), archive["snapshots/a.json"]);
+    const tgz = path.join(dir, "listed.tgz");
+    await createBundle(staticDir, tgz);
+    const names: string[] = [];
+    await list({ file: tgz, onentry: (entry) => names.push(entry.path) });
+    expect(names.some((name) => name.includes("attempts"))).toBe(false);
+    expect(names).toContain("./snapshots/a.json");
   });
 })
 

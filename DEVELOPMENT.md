@@ -16,8 +16,11 @@ server-side. Distributed as `npx <pkg> upload …` once published to npm.
 
 ## What it does
 
-1. Collect git metadata (`commit_sha`, `branch`, `pr_number`, `parent_shas`) — env overrides
-   (`COMMIT_SHA`, `BRANCH`, `PR_NUMBER`, or GitHub Actions' `GITHUB_HEAD_REF`/`GITHUB_REF`) win. On a
+1. Collect git metadata (`commit_sha`, `branch`, `pr_number`, `parent_shas`). The branch is `BRANCH`, then the
+   PR head branch (`GITHUB_HEAD_REF`, `BITBUCKET_BRANCH`), then the checked-out branch; only on a detached checkout
+   the host's own branch variable (README, "Which branch a build is for"). When nothing names a branch the run
+   stops (`no_branch`); it never registers `HEAD`. A local `--auto-accept-changes` on a dirty checkout stops
+   before step 2. On a
    GitHub Actions `pull_request`/`pull_request_target` run it also sends the PR head (`prHeadSha`, from the
    event payload) when the checkout is that head or the event's own merge commit, so the server posts the
    PR's check on the head even when a shallow merge checkout hides the merge's parents.
@@ -39,7 +42,8 @@ The API key only ever travels in the `Authorization` header and is redacted from
 
 A silently dropped upload shouldn't leave CI green ("green but nothing was uploaded"). So by default
 **any operational failure fails the job**: a missing or empty `--static-dir`, a network or timeout
-error, a missing/invalid `UIVERIFY_API_KEY`, or even a failure building the CLI itself is logged loudly
+error, a missing/invalid `UIVERIFY_API_KEY`, a checkout whose branch the CLI can't tell, a local
+`--auto-accept-changes` from a checkout with uncommitted changes, or even a failure building the CLI itself is logged loudly
 (`[uiverify] ✗ …`) and the step **exits 1**.
 
 Opt out with **`--no-strict`**: operational failures are then swallowed with a `[uiverify] ⚠ …` warning

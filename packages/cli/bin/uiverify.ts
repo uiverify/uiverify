@@ -8,6 +8,8 @@ import {
   createBundle,
   createScreenshotBundle,
   isStorybookStaticDir,
+  failedTestCaptures,
+  failedTestsLine,
   readArchiveProducer,
 } from "../src/bundle";
 import { CLI_VERSION, type CaptureShape, httpIngestClient } from "../src/client";
@@ -44,6 +46,7 @@ import {
 import { forkRunMerge, historyStep } from "../src/history";
 import { type AuthDeps, runLogin, runLogout, runWhoami, shouldOpenBrowser } from "../src/login";
 import { holdSecret, redact } from "../src/redact";
+import { RefusalError } from "../src/refusal";
 import { resolveStrict } from "../src/strict";
 import { type UploadDeps, defaultTmpFile, runUpload } from "../src/upload";
 
@@ -78,6 +81,11 @@ const ENV_HELP = `Environment:
   UIVERIFY_API_KEY     Project API key. Required in CI; on your own machine, \`uiverify login\` instead.
                        When set, it is used even if you are signed in.
   UIVERIFY_API_URL     Override the default UI Verify API URL (https://uiverify.ai); for self-host/local dev.
+  BRANCH               The branch an upload or check is for, over git and your CI's own variables. Set it
+                       when a run stops because it can't tell which branch the build is for.
+  PR_NUMBER            The pull request the build belongs to, set with BRANCH when your CI exposes none
+                       the CLI reads.
+  COMMIT_SHA           The commit to record instead of \`git rev-parse HEAD\`.
   UIVERIFY_TELEMETRY   Set to 0 to stop sending UI Verify a short report when a run fails before its
                        build reaches UI Verify, or a login ends without signing in (no code, file contents
                        or environment values, except the repository's name when signed in).`;
@@ -133,6 +141,8 @@ Options:
   --working-directory <dir>  Run in this directory (default: current directory).
   --api-url <url>            UI Verify API URL (default: https://uiverify.ai; override for self-host/local).
   --auto-accept-changes      Accept this build's changes as the new baseline (pass on merges to main).
+                             Outside CI it stops on uncommitted or untracked files: commit, or
+                             git stash -u and rebuild, then rerun.
   --exit-zero-on-changes     Detect but don't block: a changed (needs-review) verdict exits 0 and stays
                              pending review in the dashboard. failed/blocked still exit non-zero.
   --render-all               Render every story, even when the bundle's dependency graph shows a change
@@ -350,7 +360,9 @@ async function resolveCommon(rest: string[], spec: ParseSpec, cmdName: "upload" 
 
   function failRun(error: unknown): never {
     const stage = progress.stage;
-    const failure = stage === "done" ? null : () => classifyFailure(stage, error, sanitize, { signedIn: credentialKind === "login" });
+    // A refusal that carries no report (a local dirty auto-accept) sends none: its file names stay on the machine.
+    const unreported = stage === "done" || (error instanceof RefusalError && error.report === null);
+    const failure = unreported ? null : () => classifyFailure(stage, error, sanitize, { signedIn: credentialKind === "login" });
     softFail(error instanceof Error ? error.message : String(error), failure);
   }
 
@@ -436,6 +448,12 @@ function uploadDepsFor(ctx: CommonContext): UploadDeps {
     isStorybook: isStorybookStaticDir,
     bundleContentHash,
     readProducer: ctx.isScreenshots ? () => null : readArchiveProducer,
+    failedTestsLine: ctx.isScreenshots
+      ? () => null
+      : (dir) => {
+          const shown = path.relative(ctx.cwd, dir);
+          return failedTestsLine(failedTestCaptures(dir), shown.startsWith("..") || shown === "" ? dir : shown);
+        },
     bundleGraph,
     tmpFile: defaultTmpFile,
     log: ctx.log,

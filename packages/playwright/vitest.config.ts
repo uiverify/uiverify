@@ -6,5 +6,6 @@ export default defineConfig({
     exclude: ["**/node_modules/**", "**/dist/**"],
     environment: "node",
     globals: false,
+    globalSetup: ["e2e/build.ts"],
   },
 });

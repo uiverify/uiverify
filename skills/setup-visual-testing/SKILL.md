@@ -176,6 +176,14 @@ key, then upload from a separate `workflow_run` workflow that never runs the PR'
 the follow-ups listed at its end. If you can't tell (no `gh`, not on GitHub), ask the user whether the repo
 takes pull requests from forks. Background: https://uiverify.ai/docs/open-source-and-forks
 
+**Not on GitHub Actions?** The upload has to know which branch it is for, and many CI checkouts are a
+detached HEAD that names none. The CLI reads the branch itself on Bitbucket Pipelines, GitLab CI, Jenkins
+multibranch Pipelines and Buildkite branch builds; anywhere else set `BRANCH` to the branch name in the upload step (and
+`PR_NUMBER` for a pull request build), or the upload stops with `can't tell which branch this build is
+for`. GitLab merge request, Jenkins change request and Buildkite pull request builds need both set: use the
+recipes at https://uiverify.ai/docs/cli-reference#pull-request-builds-on-gitlab-jenkins-and-buildkite.
+Skip the upload on tag builds; they belong to no branch.
+
 ```yaml
 # .github/workflows/visual.yml
 name: Visual

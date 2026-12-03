@@ -1,5 +1,12 @@
 import type { Plugin, ViteUserConfig } from "vitest/config";
-import { type CapturedSnapshot, resolveOutDir, writeSnapshot } from "@uiverify/archive-core";
+import {
+  beginAttempt,
+  type CapturedSnapshot,
+  flagAttempt,
+  resolveOutDir,
+  testFailureMessage,
+  writeSnapshot,
+} from "@uiverify/archive-core";
 import { resolveBrowserApi } from "./browser-api";
 import { clearOncePerRun } from "./clear-once";
 import { fetchResource } from "./fetch-resource";
@@ -33,6 +40,9 @@ declare module "vitest" {
     __uiverify: { disableAutoSnapshot: boolean; networkIdleTimeout: number };
   }
 }
+
+/** What an attempt Vitest retried carries when it ended before the SDK could flag it: a retry means it failed. */
+const RETRIED_TEST_MESSAGE = "The test failed.";
 
 /** The default `networkIdleTimeout`. */
 const NETWORK_IDLE_TIMEOUT_MS = 5_000;
@@ -98,12 +108,22 @@ export function uiverifyPlugin(options: UiverifyPluginOptions = {}): Plugin {
           __uiverifyWriteSnapshot: async (
             ctx: { project?: { name?: string; vitest?: object } },
             snapshot: CapturedSnapshot,
+            testIds: string[],
           ) => {
             const run = ctx.project?.vitest;
             const warning = run && sharedIdWarning(run, outDir, ctx.project?.name ?? "", snapshot.id);
             if (warning) console.warn(warning);
-            writeSnapshot(outDir, snapshot);
+            const { testFailure, ...rest } = snapshot;
+            writeSnapshot(outDir, testFailure ? { ...rest, testFailure: { message: testFailureMessage(testFailure) } } : rest, {
+              testIds,
+            });
           },
+          // The attempts record (`attempts.ts` in archive-core): the reporter settles each test's last attempt
+          // once Vitest's verdict on it is final.
+          __uiverifyBeginAttempt: async (_ctx: unknown, testId: string, continuesPassed: boolean) =>
+            beginAttempt(outDir, testId, { unsettledMessage: RETRIED_TEST_MESSAGE, continuesPassed }),
+          __uiverifyFlagAttempt: async (_ctx: unknown, testId: string, message: string) =>
+            flagAttempt(outDir, testId, testFailureMessage(message)),
           __uiverifyFetchResource: async (_ctx: unknown, url: string) => fetchResource(url),
           // The network commands are best-effort: a failure answers "nothing recorded" and the capture takes
           // the path it takes without recording, never failing the test.

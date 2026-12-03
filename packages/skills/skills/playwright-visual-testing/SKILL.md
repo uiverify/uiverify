@@ -14,8 +14,9 @@ archive; UI Verify re-renders and pixel-diffs that archive server-side. So:
 > drive the page to one canonical state before the snapshot. UI Verify can't un-see a random A/B variant,
 > a live feed, or a piece of lazy content that never loaded.
 
-The snapshot fires automatically at the end of every test that passes or fails (a failed one too, so a broken
-page shows up as a visual change rather than vanishing from the build; a test that times out is skipped, and so is one that never loads anything into the built-in `page`, for example a test that drives its own `browser.newContext()` page: the run prints one warning for all of them, so drive the built-in `page` (`test.use({ storageState })` logs it in) or call `uiVerify.disableAutoSnapshot()` for a test with no UI), so your `beforeEach` + navigation *is* the
+The snapshot fires automatically at the end of every test that passes or fails (a failed one too: it shows in
+the build as a failed test with its error and a picture of the page, never as a change to accept, and so does
+any snapshot a failed test took with `uiVerify.snapshot()`; a test that times out is skipped, and so is one that never loads anything into the built-in `page`, for example a test that drives its own `browser.newContext()` page: the run prints one warning for all of them, so drive the built-in `page` (`test.use({ storageState })` logs it in) or call `uiVerify.disableAutoSnapshot()` for a test with no UI), so your `beforeEach` + navigation *is* the
 determinism surface. Integration is one import:
 
 ```diff

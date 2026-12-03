@@ -59,6 +59,8 @@ playwright test                          # archives land in uiverify-archive/ (U
 uiverify upload --static-dir uiverify-archive
 ```
 
+A failed test is captured too, along with every snapshot it took: it shows in the build as a failed test with its error and a picture of the page, never as a change to accept. "Failed" is Playwright's own unexpected result, so a `test.fail()` test that fails as expected counts as passed, and a retry that passes replaces the failed attempt's snapshots. The archive directory is not cleared between runs, so a test that failed and was then removed or not run again still shows as failed; `uiverify upload` names those captures, and deleting `uiverify-archive` before the next run drops them.
+
 Every test renders on each upload unless the archive carries a module graph. To have UI Verify skip the tests a change can't reach, put a `preview-stats.json` in the archive directory before uploading, in the [module graph format](https://uiverify.ai/docs/skip-unchanged#module-graph-format). Each snapshot records its spec file relative to the Playwright config's directory, so list your spec files as modules in the graph.
 
 ## How it works

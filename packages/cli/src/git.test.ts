@@ -4,7 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, it, expect } from "vitest";
 import {
-  branchFromEnv,
+  type BranchGit,
+  branchFor,
+  jenkinsJobName,
+  branchRefusalMessage,
   ciWatchCommand,
   collectGitMeta,
   deltaFor,
@@ -22,6 +25,7 @@ import {
   repoFullNameFromEnv,
   resolveSshHostAlias,
 } from "./git";
+import { RefusalError } from "./refusal";
 
 /** The delta exactly as the upload computes it: the checkout's uncommitted list first, then the bases. */
 function delta(
@@ -69,12 +73,199 @@ describe("git", () => {
     expect(parseParents("   ")).toEqual([]);
   });
 
-  it("branchFromEnv prefers BRANCH, then GITHUB_HEAD_REF, then BITBUCKET_BRANCH, then the git fallback", () => {
-    expect(branchFromEnv({ BRANCH: "feat" }, "fb")).toBe("feat");
-    expect(branchFromEnv({ GITHUB_HEAD_REF: "pr-branch" }, "fb")).toBe("pr-branch");
-    expect(branchFromEnv({ BITBUCKET_BRANCH: "bb-branch" }, "fb")).toBe("bb-branch");
-    expect(branchFromEnv({ GITHUB_HEAD_REF: "gh", BITBUCKET_BRANCH: "bb" }, "fb")).toBe("gh");
-    expect(branchFromEnv({}, "fb")).toBe("fb");
+  describe("branchFor", () => {
+    const H = "a".repeat(40);
+    const P = "b".repeat(40);
+    const checkout = (attached: string | null, head: string | null): BranchGit => ({ attached, head });
+    const detached = checkout(null, H);
+    const none = { refused: "none" };
+    const tag = { refused: "tag" };
+    const hostNone = { refused: "host-none" };
+    const mismatch = { refused: "mismatch" };
+
+    it("prefers BRANCH, then GITHUB_HEAD_REF, then BITBUCKET_BRANCH, then the attached local branch", () => {
+      const at = checkout("local", H);
+      expect(branchFor({ BRANCH: "feat", GITHUB_HEAD_REF: "gh" }, at)).toEqual({ branch: "feat" });
+      expect(branchFor({ GITHUB_HEAD_REF: "pr-branch", BITBUCKET_BRANCH: "bb" }, at)).toEqual({ branch: "pr-branch" });
+      expect(branchFor({ BITBUCKET_BRANCH: "bb-branch" }, at)).toEqual({ branch: "bb-branch" });
+      expect(branchFor({}, at)).toEqual({ branch: "local" });
+    });
+
+    /** Would catch: a CI source read ahead of the attached branch, changing the branch of a run that works today. */
+    it("keeps the attached branch over every CI source", () => {
+      const env = { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/other", GITHUB_SHA: H, GITLAB_CI: "true", CI_COMMIT_REF_NAME: "gl", CI_COMMIT_SHA: H };
+      expect(branchFor(env, checkout("local", H))).toEqual({ branch: "local" });
+    });
+
+    /** Would catch: the literal HEAD from a `BRANCH=$(git rev-parse --abbrev-ref HEAD)` template registered as a branch. */
+    it("reads the literal HEAD from any source as no answer", () => {
+      expect(branchFor({ BRANCH: "HEAD", GITHUB_HEAD_REF: "gh" }, detached)).toEqual({ branch: "gh" });
+      expect(branchFor({ GITHUB_HEAD_REF: "HEAD", BITBUCKET_BRANCH: "HEAD", BRANCH: "HEAD" }, { ...detached, attached: "local" })).toEqual({ branch: "local" });
+      expect(branchFor({}, checkout("HEAD", H))).toEqual(none);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/HEAD", GITHUB_SHA: H }, detached)).toEqual(none);
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "HEAD", JOB_BASE_NAME: "HEAD", GIT_COMMIT: H }, detached)).toEqual(hostNone);
+    });
+
+    it("reads GitHub's GITHUB_REF on a detached checkout of its own commit", () => {
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/x", GITHUB_SHA: H }, detached)).toEqual({ branch: "x" });
+    });
+
+    /** Would catch: a workflow_run/schedule job (GITHUB_SHA is the default-branch tip) registering its checkout on
+     *  that branch, a missing commit variable passing the check, or a mismatch worded as "nothing names a branch"
+     *  (which invites copying the host's branch into BRANCH, registering the other commit on it). */
+    it("skips a branch variable whose commit variable isn't the checkout, saying so when it names another commit", () => {
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: P }, detached)).toEqual(mismatch);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main" }, detached)).toEqual(none);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: H.slice(0, 7) }, detached)).toEqual(none);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: H }, checkout(null, null))).toEqual(none);
+      expect(branchFor({ GITLAB_CI: "true", CI_COMMIT_REF_NAME: "feat", CI_COMMIT_SHA: P }, detached)).toEqual(mismatch);
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "feat", JOB_BASE_NAME: "feat", GIT_COMMIT: P }, detached)).toEqual(mismatch);
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "feat", JOB_BASE_NAME: "feat" }, detached)).toEqual(hostNone);
+      expect(branchFor({ BUILDKITE: "true", BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: P }, detached)).toEqual(mismatch);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/pull/7/merge", GITHUB_SHA: P }, detached)).toEqual(none);
+    });
+
+    it("reads a tag or pull ref as no answer, a tag with its own reason", () => {
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/tags/v1", GITHUB_SHA: H }, detached)).toEqual(tag);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/pull/7/merge", GITHUB_SHA: H }, detached)).toEqual(none);
+    });
+
+    it("reads GitLab's ref name, but not on a tag pipeline", () => {
+      const gl = { GITLAB_CI: "true", CI_COMMIT_REF_NAME: "feat", CI_COMMIT_SHA: H };
+      expect(branchFor(gl, detached)).toEqual({ branch: "feat" });
+      expect(branchFor({ ...gl, CI_COMMIT_TAG: "v1" }, detached)).toEqual(tag);
+    });
+
+    it("reads a Jenkins multibranch job's BRANCH_NAME, but not on a tag build", () => {
+      const jk = { JENKINS_URL: "https://ci/", BRANCH_NAME: "feature/x", JOB_BASE_NAME: "feature%2Fx", GIT_COMMIT: H };
+      expect(branchFor(jk, detached)).toEqual({ branch: "feature/x" });
+      expect(branchFor({ ...jk, BRANCH_NAME: "v1", JOB_BASE_NAME: "v1", TAG_NAME: "v1" }, detached)).toEqual(tag);
+    });
+
+    /** Would catch: a freestyle or classic Pipeline job's `BRANCH_NAME` build parameter (Jenkins exports parameters
+     *  to the environment) read as a multibranch branch, so a job named `web-ci` building `origin/main` or a local
+     *  "Merge before build" registers on that branch. */
+    it("reads BRANCH_NAME only when the job is named after it, as a multibranch branch job is", () => {
+      const param = { JENKINS_URL: "https://ci/", JOB_BASE_NAME: "web-ci", GIT_COMMIT: H };
+      expect(branchFor({ ...param, BRANCH_NAME: "feature" }, detached)).toEqual(hostNone);
+      expect(branchFor({ ...param, BRANCH_NAME: "origin/main" }, detached)).toEqual(hostNone);
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "main", GIT_COMMIT: H }, detached)).toEqual(hostNone);
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "feature/x", JOB_BASE_NAME: "feature/x", GIT_COMMIT: H }, detached)).toEqual(hostNone);
+    });
+
+    it("names a branch job the way Jenkins' branch-api does", () => {
+      expect(jenkinsJobName("main")).toBe("main");
+      expect(jenkinsJobName("feature/x")).toBe("feature%2Fx");
+      expect(jenkinsJobName("a#b%c?d[e]f\\g")).toBe("a%23b%25c%3Fd%5Be%5Df%5Cg");
+      expect(jenkinsJobName(".")).toBe("%2E");
+      expect(jenkinsJobName("..")).toBe("%2E.");
+      expect(jenkinsJobName("")).toBe("%00");
+      expect(jenkinsJobName("a.b")).toBe("a.b");
+    });
+
+    /** Would catch: the git plugin's GIT_BRANCH read, which names the target branch of a "Merge before build" PR
+     *  job (so its merge tree would register as a build of main) and is `origin/`-prefixed or `detached` elsewhere. */
+    it("ignores Jenkins' GIT_BRANCH: a freestyle or classic Pipeline job with no BRANCH_NAME names no branch", () => {
+      expect(branchFor({ JENKINS_URL: "https://ci/", GIT_BRANCH: "origin/main", GIT_COMMIT: H }, detached)).toEqual(hostNone);
+      expect(branchFor({ JENKINS_URL: "https://ci/", GIT_BRANCH: "main", GIT_COMMIT: H }, detached)).toEqual(hostNone);
+    });
+
+    it("reads Buildkite's branch, not comparing its unresolved literal HEAD commit, but not on a tag build", () => {
+      const bk = { BUILDKITE: "true", BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: H };
+      expect(branchFor(bk, detached)).toEqual({ branch: "feat" });
+      expect(branchFor({ ...bk, BUILDKITE_COMMIT: "HEAD" }, detached)).toEqual({ branch: "feat" });
+      expect(branchFor({ ...bk, BUILDKITE_PULL_REQUEST: "false" }, detached)).toEqual({ branch: "feat" });
+      expect(branchFor({ ...bk, BUILDKITE_TAG: "v1" }, detached)).toEqual(tag);
+    });
+
+    /** Would catch: a Bitbucket or CircleCI tag build getting the "none" line, whose "set BRANCH" invites
+     *  `BRANCH=main` on a release pipeline that auto-accepts main's baseline from the tag commit. */
+    it("gives a Bitbucket or CircleCI tag build the tag line, and their other detached builds the none line", () => {
+      expect(branchFor({ BITBUCKET_BUILD_NUMBER: "7", BITBUCKET_TAG: "v1", BITBUCKET_COMMIT: H }, detached)).toEqual(tag);
+      expect(branchFor({ CIRCLECI: "true", CIRCLE_TAG: "v1", CIRCLE_SHA1: H }, detached)).toEqual(tag);
+      expect(branchFor({ BITBUCKET_BUILD_NUMBER: "7", BITBUCKET_COMMIT: H }, detached)).toEqual({ refused: "none" });
+      expect(branchFor({ CIRCLE_TAG: "v1" }, detached)).toEqual({ refused: "none" });
+      expect(branchFor({ BITBUCKET_BUILD_NUMBER: "7", BITBUCKET_BRANCH: "feat", BITBUCKET_TAG: "v1" }, detached)).toEqual({ branch: "feat" });
+    });
+
+    /** Would catch: a host's PR/MR build (often a merge of the branch with its target) registered as a plain branch
+     *  build with no PR number, which stamps the branch's skip-unchanged checkpoints at a throwaway merge commit. */
+    it("refuses a host's PR/MR build with its own reason, unless BRANCH names it", () => {
+      expect(branchFor({ GITLAB_CI: "true", CI_COMMIT_REF_NAME: "feat", CI_COMMIT_SHA: H, CI_MERGE_REQUEST_IID: "3" }, detached)).toEqual({ refused: "gitlab-mr" });
+      expect(branchFor({ JENKINS_URL: "https://ci/", BRANCH_NAME: "PR-12", JOB_BASE_NAME: "PR-12", GIT_COMMIT: H, CHANGE_ID: "12" }, detached)).toEqual({ refused: "jenkins-change" });
+      expect(branchFor({ BUILDKITE: "true", BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: H, BUILDKITE_PULL_REQUEST: "12" }, detached)).toEqual({ refused: "buildkite-pr" });
+      expect(branchFor({ BRANCH: "feat", GITLAB_CI: "true", CI_MERGE_REQUEST_IID: "3" }, detached)).toEqual({ branch: "feat" });
+    });
+
+    /** Would catch: a tag reason from one host hiding another host's PR/MR reason, whose fix differs. */
+    it("keeps a PR/MR build's reason over a tag's, whichever host is read first", () => {
+      const ghTag = { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/tags/v1", GITHUB_SHA: H };
+      expect(branchFor({ ...ghTag, BUILDKITE: "true", BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: H, BUILDKITE_PULL_REQUEST: "12" }, detached)).toEqual({ refused: "buildkite-pr" });
+      expect(branchFor({ GITLAB_CI: "true", CI_MERGE_REQUEST_IID: "3", BUILDKITE: "true", BUILDKITE_TAG: "v1" }, detached)).toEqual({ refused: "gitlab-mr" });
+    });
+
+    /** Would catch: the reasons ranked by which host is read first rather than by whose fix is most specific (a
+     *  PR/MR build, then a tag, then a mismatch, then nothing). */
+    it("keeps a tag's reason over a mismatch's, and a PR/MR build's over both", () => {
+      const ghMismatch = { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: P };
+      expect(branchFor({ ...ghMismatch, BUILDKITE: "true", BUILDKITE_TAG: "v1" }, detached)).toEqual(tag);
+      expect(branchFor({ GITHUB_ACTIONS: "true", GITHUB_REF: "refs/tags/v1", GITHUB_SHA: H, GITLAB_CI: "true", CI_COMMIT_REF_NAME: "feat", CI_COMMIT_SHA: P }, detached)).toEqual(tag);
+      expect(branchFor({ ...ghMismatch, GITLAB_CI: "true", CI_MERGE_REQUEST_IID: "3" }, detached)).toEqual({ refused: "gitlab-mr" });
+      expect(branchFor({ ...ghMismatch, JENKINS_URL: "https://ci/" }, detached)).toEqual(mismatch);
+    });
+
+    /** Would catch: a GitLab, Jenkins or Buildkite job that names no branch left without the link to the section
+     *  that says how it names one (a freestyle job would then hand-write BRANCH=$GIT_BRANCH, registering
+     *  `origin/main`), or the link
+     *  printed on a host whose section doesn't exist. */
+    it("points a documented host's unnamed build at its /docs section", () => {
+      expect(branchFor({ GITLAB_CI: "true" }, detached)).toEqual(hostNone);
+      expect(branchFor({ BUILDKITE: "true" }, detached)).toEqual(hostNone);
+      expect(branchFor({ GITHUB_ACTIONS: "true" }, detached)).toEqual(none);
+      expect(branchFor({ CI: "true" }, detached)).toEqual(none);
+    });
+
+    /** Would catch: a generic BRANCH_NAME from a Makefile or direnv read on a laptop. */
+    it("ignores a host's variables without its marker", () => {
+      expect(branchFor({ BRANCH_NAME: "feat", GIT_COMMIT: H }, detached)).toEqual(none);
+      expect(branchFor({ CI_COMMIT_REF_NAME: "feat", CI_COMMIT_SHA: H }, detached)).toEqual(none);
+      expect(branchFor({ BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: H }, detached)).toEqual(none);
+      expect(branchFor({ GITHUB_REF: "refs/heads/x", GITHUB_SHA: H }, detached)).toEqual(none);
+    });
+
+    it("tries the next source when one is skipped", () => {
+      const env = { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: P, BUILDKITE: "true", BUILDKITE_BRANCH: "feat", BUILDKITE_COMMIT: H };
+      expect(branchFor(env, detached)).toEqual({ branch: "feat" });
+    });
+
+    it("refuses a detached checkout nothing names", () => {
+      expect(branchFor({}, detached)).toEqual(none);
+      expect(branchFor({}, checkout(null, null))).toEqual(none);
+    });
+
+    it("words each refusal", () => {
+      expect(branchRefusalMessage("none")).toBe(
+        "can't tell which branch this build is for: the checkout is a detached HEAD and nothing names a branch. Check out a branch, or set BRANCH to the branch name (and PR_NUMBER for a pull request build).",
+      );
+      expect(branchRefusalMessage("host-none")).toBe(
+        "can't tell which branch this build is for: the checkout is a detached HEAD and nothing names a branch. Check out a branch, or set BRANCH to the branch name (and PR_NUMBER for a pull request build). See https://uiverify.ai/docs/cli-reference#how-do-i-run-uiverify-outside-github-actions",
+      );
+      expect(branchRefusalMessage("mismatch")).toBe(
+        "can't tell which branch this build is for: the CI names a branch, but the checkout is a different commit. Set BRANCH to the branch this commit belongs to (and PR_NUMBER for a pull request build).",
+      );
+      expect(branchRefusalMessage("tag")).toBe(
+        "can't tell which branch this build is for: this is a tag build. Skip the upload on tag builds, or set BRANCH to the branch the tag was cut from and drop --auto-accept-changes.",
+      );
+      expect(branchRefusalMessage("gitlab-mr")).toBe(
+        "can't tell which branch this build is for: this is a GitLab merge request build. Set BRANCH and PR_NUMBER from its variables: https://uiverify.ai/docs/cli-reference#pull-request-builds-on-gitlab-jenkins-and-buildkite",
+      );
+      expect(branchRefusalMessage("jenkins-change")).toBe(
+        "can't tell which branch this build is for: this is a Jenkins change request build. Set BRANCH and PR_NUMBER from its variables: https://uiverify.ai/docs/cli-reference#pull-request-builds-on-gitlab-jenkins-and-buildkite",
+      );
+      expect(branchRefusalMessage("buildkite-pr")).toBe(
+        "can't tell which branch this build is for: this is a Buildkite pull request build. Set BRANCH and PR_NUMBER from its variables: https://uiverify.ai/docs/cli-reference#pull-request-builds-on-gitlab-jenkins-and-buildkite",
+      );
+    });
   });
 
   it("prNumberFromEnv reads the override, the GitHub pull ref, or the Bitbucket PR id", () => {
@@ -561,6 +752,7 @@ describe("collectGitMeta prHeadSha (real git)", () => {
     GITHUB_ACTIONS: "true",
     GITHUB_EVENT_NAME: "pull_request",
     GITHUB_REF: "refs/pull/7/merge",
+    GITHUB_HEAD_REF: "feat",
     GITHUB_SHA: M,
     GITHUB_EVENT_PATH: eventFile,
     ...over,
@@ -646,6 +838,24 @@ describe("collectGitMeta prHeadSha (real git)", () => {
   /** Would catch: the GITHUB_ACTIONS gate dropped, so any CI that exports a stray event path reports a head. */
   it("sends nothing off GitHub Actions", () => {
     expect(at(M, pr({ GITHUB_ACTIONS: undefined }))).toBeNull();
+  });
+
+  /** Would catch: a detached checkout that names no branch registering `HEAD`, the refusal reported as a
+   *  generic git failure, or the host's commit compared with `COMMIT_SHA` instead of the checkout. */
+  it("refuses a detached checkout that nothing names a branch for", () => {
+    g("checkout", "-q", "--detach", M);
+    const refuse = (): unknown => collectGitMeta(dir, { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/pull/7/merge", GITHUB_SHA: M });
+    expect(refuse).toThrow(RefusalError);
+    expect(refuse).toThrow("can't tell which branch this build is for");
+    try {
+      refuse();
+    } catch (e) {
+      expect(e instanceof RefusalError ? e.report : undefined).toEqual({ stage: "git", errorClass: "no_branch" });
+    }
+    expect(collectGitMeta(dir, { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: M }).branch).toBe("main");
+    expect(() =>
+      collectGitMeta(dir, { GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_SHA: N, COMMIT_SHA: N }),
+    ).toThrow("the checkout is a different commit");
   });
 });
 

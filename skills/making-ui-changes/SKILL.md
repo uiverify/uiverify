@@ -25,7 +25,7 @@ Editing a shared component changes every screen that imports it. Grep the import
 
 ## 5. Prove it with a visual test
 
-Not done until you've looked at what moved: `check-visual-changes` mid-edit, or the PR check + `triage-visual-changes`. A story that changed which your diff shouldn't touch is a stop-and-look (usually move 4), not an accept.
+Not done until you've looked at what moved: `check-visual-changes` mid-edit, or the PR check + `triage-visual-changes`. A check that stops with "can't tell which branch" is on a detached HEAD: create a branch (or, mid-rebase, set `BRANCH`) and rerun. A story that changed which your diff shouldn't touch is a stop-and-look (usually move 4), not an accept.
 
 ## 6. Kill flake at the source
 

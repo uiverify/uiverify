@@ -250,5 +250,7 @@ baseline" without opening the dashboard.
   check before rendering. Relay its `blocked.message` (or its `headline` and `nextSteps` when there is no
   `message`) to the user and stop. Don't re-run the build until the user has resolved the block the way
   it says: until then every re-run is paused too.
+- **A `uiverify check` that stops with "can't tell which branch"** made no build: the checkout is a
+  detached HEAD. Create a branch (or, mid-rebase, set `BRANCH`) and rerun it.
 - **Distinguish "new story" from "changed story."** A first-baseline story has nothing to diff; it's not
   a regression, just needs a baseline. Bucket it separately.

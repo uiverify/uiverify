@@ -1,8 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test as base, type Frame, type Page } from "@playwright/test";
-import { resolveOutDir, UI_VERIFY_MARKER_SCRIPT, uiVerifyUserAgent } from "@uiverify/archive-core";
+import { test as base, type Frame, type Page, type TestInfo } from "@playwright/test";
+import {
+  beginAttempt,
+  flagAttempt,
+  resolveOutDir,
+  settleAttempt,
+  testFailureMessage,
+  UI_VERIFY_MARKER_SCRIPT,
+  uiVerifyUserAgent,
+} from "@uiverify/archive-core";
 import { PlaywrightArchiver, type SnapshotOptions } from "./archiver";
 import { pageScriptSource } from "./page-script";
 
@@ -65,10 +73,33 @@ interface UiVerifyFixtures {
   uiVerify: UiVerifyFixture;
 }
 
+/** A test attempt this worker ran whose final verdict hasn't been applied to its snapshots yet. */
+interface Unsettled {
+  outDir: string;
+  testId: string;
+  testInfo: TestInfo;
+}
+
 interface UiVerifyWorkerFixtures {
   /** The launched browser's own user-agent, read once per worker. The base we append the UI Verify
    *  marker to when the test hasn't set its own `userAgent`, so we never discard the real Chromium UA. */
   uiVerifyBaseUserAgent: string;
+  uiVerifyUnsettled: Unsettled[];
+}
+
+/** "Failed" is Playwright's own unexpected result, so a `test.fail()` test that fails as expected is a pass. */
+function isUnexpected(testInfo: TestInfo): boolean {
+  return testInfo.status !== testInfo.expectedStatus;
+}
+
+function failureMessage(testInfo: TestInfo): string {
+  return testInfo.status === "passed" ? "Expected to fail, but passed." : testFailureMessage(testInfo.error ?? testInfo.errors[0]);
+}
+
+function settleAll(unsettled: Unsettled[]): void {
+  for (const { outDir, testId, testInfo } of unsettled.splice(0)) {
+    settleAttempt(outDir, testId, isUnexpected(testInfo) ? { passed: false, message: failureMessage(testInfo) } : { passed: true });
+  }
 }
 
 export const test = base.extend<UiVerifyFixtures, UiVerifyWorkerFixtures>({
@@ -84,6 +115,21 @@ export const test = base.extend<UiVerifyFixtures, UiVerifyWorkerFixtures>({
       } finally {
         await probe.close();
       }
+    },
+    { scope: "worker" },
+  ],
+
+  // An attempt's verdict is not final when `uiVerify` tears down: `page`, `context` or a user fixture torn
+  // down after it can still fail the test, and a "pass" read there would delete an earlier attempt's flagged
+  // snapshots. So the verdict is applied only where every fixture of the attempt has finished: at the next
+  // test's setup in this worker, or at the worker's teardown (Playwright stops a worker gracefully after a
+  // failure). A worker that dies first leaves the attempt unsettled, which the next attempt and the manifest
+  // builders treat as failed, so no path deletes or unflags on a verdict that could still change.
+  uiVerifyUnsettled: [
+    async ({}, use) => {
+      const unsettled: Unsettled[] = [];
+      await use(unsettled);
+      settleAll(unsettled);
     },
     { scope: "worker" },
   ],
@@ -105,7 +151,14 @@ export const test = base.extend<UiVerifyFixtures, UiVerifyWorkerFixtures>({
   // `auto: true` so the fixture runs for EVERY test even when it isn't referenced — that's what makes the
   // import swap enough to get an end-of-test snapshot of `page` per test, with no per-test boilerplate.
   uiVerify: [
-    async ({ page }, use, testInfo) => {
+    async ({ page, uiVerifyUnsettled }, use, testInfo) => {
+      settleAll(uiVerifyUnsettled);
+      const outDir = resolveOutDir();
+      const testId = testInfo.repeatEachIndex ? `${testInfo.testId}#${testInfo.repeatEachIndex}` : testInfo.testId;
+      // Also creates the archive dir, so a run where every test is skipped reaches the CLI's "nothing to
+      // upload" message rather than "--static-dir does not exist".
+      beginAttempt(outDir, testId);
+      uiVerifyUnsettled.push({ outDir, testId, testInfo });
       // Also flag every page via a `window` global at RECORD time, before the app's code runs, so
       // `isUIVerify()` is true even where the UA can't be read (the record-side analog of the second
       // signal the capturer sets at replay). Registered before the test navigates, so it applies to the
@@ -138,7 +191,7 @@ export const test = base.extend<UiVerifyFixtures, UiVerifyWorkerFixtures>({
       const startedAt = Date.now();
       const timeLeft = () =>
         testInfo.timeout > 0 ? testInfo.timeout - (Date.now() - startedAt) : Number.POSITIVE_INFINITY;
-      const archiver = new PlaywrightArchiver(page, { outDir: resolveOutDir(), idBase, title, sourcePath, timeLeft });
+      const archiver = new PlaywrightArchiver(page, { outDir, idBase, title, sourcePath, timeLeft, testId });
       let auto = true;
 
       await use({
@@ -152,21 +205,22 @@ export const test = base.extend<UiVerifyFixtures, UiVerifyWorkerFixtures>({
       page.off("domcontentloaded", markLoaded);
       page.off("framenavigated", markMainFrameLoaded);
 
+      // What the attempt wrote so far is flagged now if it already failed; the settled verdict decides again.
+      const failure = isUnexpected(testInfo) ? { message: failureMessage(testInfo) } : undefined;
+      if (failure) flagAttempt(outDir, testId, failure.message);
+
       // Auto-snapshot the final state unless the test already snapshotted itself. A failed test is captured
-      // too: its own report says it failed, while a snapshot that vanished from the build would hide that its
-      // UI changed. A test that timed out or was interrupted is not: its page may be stuck, and a capture
+      // too, as a failed test with its error: a snapshot that vanished from the build would hide the failure.
+      // A test that timed out or was interrupted is not: its page may be stuck, and a capture
       // that never returns would hold up the teardown. When a failed test leaves no page to capture (a
       // crash, a closed page), that capture error is left out of its report.
       if (auto && archiver.count === 0 && (testInfo.status === "passed" || testInfo.status === "failed")) {
         if (await isUnusedBlankPage(page, loaded)) {
-          // Create the archive dir so a run where every test is skipped reaches the CLI's "nothing to upload"
-          // message rather than "--static-dir does not exist".
-          fs.mkdirSync(resolveOutDir(), { recursive: true });
           if (claimBlankPageWarning()) console.warn(blankPageWarning(idBase));
           return;
         }
         try {
-          await archiver.capture();
+          await archiver.capture("", {}, failure);
         } catch (err) {
           if (testInfo.status === "passed") throw err;
         }

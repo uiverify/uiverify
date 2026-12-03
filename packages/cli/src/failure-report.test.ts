@@ -18,6 +18,7 @@ import {
   loginEndingReporter,
   sendReport,
 } from "./failure-report";
+import { RefusalError } from "./refusal";
 import { HttpStatusError } from "./retry";
 
 const posix = { repoRoot: "/work/app", home: "/Users/jane" };
@@ -179,6 +180,17 @@ describe("classifyFailure", () => {
       stage: "capture",
       errorClass: "unreadable_capture",
       message: "clean(a capture file could not be read)",
+    });
+  });
+
+  /** Would catch: the branch refusal reported as a generic `git_failed`, which the onboarding page words as "needs a
+   *  git repository". */
+  it("reports a refusal under its own step and class", () => {
+    const err = new RefusalError("can't tell which branch this build is for", { stage: "git", errorClass: "no_branch" });
+    expect(classifyFailure("git", err, same, key)).toEqual({
+      stage: "git",
+      errorClass: "no_branch",
+      message: "clean(can't tell which branch this build is for)",
     });
   });
 

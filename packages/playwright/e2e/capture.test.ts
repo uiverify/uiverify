@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 /**
- * Builds the package and runs the Playwright suite in `e2e/fixture` against the build, then checks which
+ * Runs the Playwright suite in `e2e/fixture` against the build (`e2e/build.ts`), then checks which
  * tests' snapshots reached the archive and how each test ended.
  */
 
@@ -34,6 +34,7 @@ interface ReportSuite {
 let snapshotTexts: Map<string, string>;
 let resourceUrls: Map<string, string[]>;
 let sourcePaths: Map<string, string>;
+let testFailures: Map<string, unknown>;
 let outcomes: Map<string, string>;
 let errors: Map<string, string>;
 let stderrs: Map<string, string>;
@@ -51,7 +52,8 @@ async function runFixture(archiveDir: string, args: string[] = [], env: Record<s
           ...env,
           TMPDIR: tmpDir,
           UIVERIFY_ARCHIVE_DIR: archiveDir,
-          PLAYWRIGHT_E2E_OUTPUT: path.join(outDir, "results"),
+          // Its own per run: Playwright empties its output dir as a run starts, and the runs go in parallel.
+          PLAYWRIGHT_E2E_OUTPUT: path.join(tmpDir, `results-${path.basename(archiveDir)}`),
         },
       })
     ).stdout;
@@ -69,10 +71,11 @@ function snapshotIdsIn(dir: string): string[] {
 }
 
 beforeAll(async () => {
-  await promisify(execFile)(path.join(packageDir, "node_modules/.bin/tsup"), [], { cwd: packageDir });
-  const report = await runFixture(outDir);
-  await runFixture(missingArchiveDir, ["--grep", "drives its own page$"]);
-  await runFixture(firefoxDir, ["--grep", "drives its own page$|sets empty content"], { PLAYWRIGHT_E2E_BROWSER: "firefox" });
+  const [report] = await Promise.all([
+    runFixture(outDir),
+    runFixture(missingArchiveDir, ["--grep", "drives its own page$"]),
+    runFixture(firefoxDir, ["--grep", "drives its own page$|sets empty content"], { PLAYWRIGHT_E2E_BROWSER: "firefox" }),
+  ]);
   firefoxSnapshotIds = new Set(snapshotIdsIn(firefoxDir));
   outcomes = new Map();
   errors = new Map();
@@ -93,14 +96,16 @@ beforeAll(async () => {
   snapshotTexts = new Map();
   resourceUrls = new Map();
   sourcePaths = new Map();
+  testFailures = new Map();
   const dir = path.join(outDir, "snapshots");
   for (const file of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     const snapshot = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
     snapshotTexts.set(snapshot.id, JSON.stringify(snapshot.dom));
     resourceUrls.set(snapshot.id, Object.keys(snapshot.resources ?? {}));
     sourcePaths.set(snapshot.id, snapshot.sourcePath);
+    testFailures.set(snapshot.id, snapshot.testFailure);
   }
-}, 180_000);
+}, 300_000);
 
 afterAll(() => {
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -127,6 +132,45 @@ describe("the automatic snapshot", () => {
   it("leaves a capture error out of an expected failure", () => {
     expect(outcomes.get("expected to fail with its page closed")).toBe("expected");
     expect(errors.get("expected to fail with its page closed")).not.toContain("closed");
+  });
+});
+
+describe("a test that did not end the way Playwright calls a pass", () => {
+  it("leaves a passing test's snapshot unflagged", () => {
+    expect(testFailures.get("capture.spec.ts > passes")).toBeUndefined();
+  });
+
+  /** Catches a failed test's capture reaching UI Verify as an ordinary screenshot someone could accept. */
+  it("flags a failed test's automatic snapshot with its error, without colours or the call log", () => {
+    const failure = testFailures.get("capture.spec.ts > fails an assertion");
+    expect(failure).toEqual({ message: expect.stringContaining("toHaveText") });
+    expect(JSON.stringify(failure)).not.toMatch(/\\u001b|Call log/);
+  });
+
+  /** Catches only the automatic snapshot being flagged: a reviewer can't tell which manual ones came first. */
+  it("flags a failed test's manual snapshot", () => {
+    expect(testFailures.get("capture.spec.ts > fails after a manual snapshot::mid-test")).toEqual({
+      message: expect.stringContaining("failed after its snapshot"),
+    });
+  });
+
+  /** Catches a timed-out test's manual snapshot escaping the flag: it takes no automatic one. */
+  it("flags the manual snapshot of a test that timed out", () => {
+    expect(testFailures.get("capture.spec.ts > times out after a manual snapshot::mid-test")).toEqual({
+      message: expect.stringContaining("Test timeout of 2000ms exceeded"),
+    });
+  });
+
+  /** Catches "failed" read as the raw status: a `test.fail()` test failing as expected is a pass. */
+  it("leaves a test.fail() test that failed as expected unflagged", () => {
+    expect(snapshotTexts.get("capture.spec.ts > fails as expected")).toContain("expected failure");
+    expect(testFailures.get("capture.spec.ts > fails as expected")).toBeUndefined();
+  });
+
+  it("flags a test.fail() test that passed", () => {
+    expect(testFailures.get("capture.spec.ts > passes though expected to fail")).toEqual({
+      message: "Expected to fail, but passed.",
+    });
   });
 });
 

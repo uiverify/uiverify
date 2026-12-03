@@ -89,6 +89,9 @@ and the PNG step replaces the build step:
           UIVERIFY_API_KEY: ${{ secrets.UIVERIFY_API_KEY }}
 ```
 
+On a CI other than GitHub Actions whose checkout is a detached HEAD, set `BRANCH` (and `PR_NUMBER` for a
+pull request build) on the upload step, as the main skill's Step 4 says.
+
 Determinism is the harness's job here (UI Verify renders nothing): pin the runner image and Xcode version so
 the simulator runtime doesn't drift (rendering differs between iOS versions). `layout: .device(config:
 .iPhone13)` already fixes the screen size and traits, whichever simulator runs the test.

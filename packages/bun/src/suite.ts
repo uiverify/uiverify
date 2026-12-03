@@ -2,7 +2,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
-import { type CapturedSnapshot, clearArchive, resolveOutDir, writeSnapshot } from "@uiverify/archive-core";
+import {
+  beginAttempt,
+  type CapturedSnapshot,
+  clearArchive,
+  resolveOutDir,
+  settleAttempt,
+  testFailureMessage,
+  writeSnapshot,
+} from "@uiverify/archive-core";
 import { afterAll, beforeAll, describe as bunDescribe, test as bunTest } from "bun:test";
 import pkg from "../package.json";
 import { StaleTestError, testScope, type TestScope } from "./context";
@@ -17,6 +25,10 @@ const PRODUCER = { name: pkg.name, version: pkg.version };
 
 const DEFAULT_NOW = "2026-01-01T00:00:00Z";
 const TEST_TIMEOUT_MS = 60_000;
+const TIMED_OUT = "The test timed out.";
+/** bun:test starts a test's timer a moment before it calls the test, so a body that returns this close to
+ *  the timeout may already have been timed out. */
+const TIMEOUT_MARGIN_MS = 100;
 
 /** Each entry runs a test once at that viewport. The `""` entry's snapshot keeps the test's own id; any other
  *  is suffixed `::<key>`. */
@@ -66,6 +78,10 @@ interface RunningTest extends TestScope {
   /** The ids this test's snapshots have taken, and the call that took each. */
   taken: Map<string, string>;
   pending: Set<Promise<unknown>>;
+  /** The test's attempts record in the archive. */
+  recordId: string;
+  startedAt: number;
+  timeoutMs: number;
 }
 
 const runningTest = new AsyncLocalStorage<RunningTest>();
@@ -128,7 +144,7 @@ async function snapshot(running: RunningTest, name: string): Promise<string> {
       producer: PRODUCER,
       sourcePath: running.sourcePath,
     };
-    writeSnapshot(resolveOutDir(), captured, { exclusive: running.exclusive });
+    writeSnapshot(resolveOutDir(), captured, { exclusive: running.exclusive, testIds: [running.recordId] });
     return ids.id;
   } catch (error) {
     // Nothing was written under the id, so a retry of the same name takes it.
@@ -192,7 +208,19 @@ export function defineSuite<Options extends SuiteOptions>(
     // this shard was dealt none of its tests, and such a shard must not start Chrome.
     let hasTests = false;
     beforeAll(() => (hasTests ? tab.start() : undefined), STARTUP_HOOK_TIMEOUT_MS);
-    afterAll(() => tab.close());
+    afterAll(() => {
+      flagUnsettled();
+      return tab.close();
+    });
+
+    // A test whose body never reached its end (bun:test timed it out and it hangs on a promise that never
+    // settles) can't flag its own snapshots, so the next test on this tab and the file's end do it: both come
+    // only once bun:test has moved past that test.
+    const unsettled = new Set<RunningTest>();
+    const flagUnsettled = () => {
+      for (const running of unsettled) settleAttempt(resolveOutDir(), running.recordId, { passed: false, message: TIMED_OUT });
+      unsettled.clear();
+    };
 
     const fileName = basename(file);
     const sourcePath = relative(process.cwd(), file);
@@ -243,8 +271,12 @@ export function defineSuite<Options extends SuiteOptions>(
       for (const [variant, viewport] of Object.entries(options.viewports)) {
         if (declared++ % shard.count !== shard.index) continue;
         hasTests = true;
+        const timeoutMs = timeoutWithFaults("testTimeoutMs", TEST_TIMEOUT_MS);
         const run = async () => {
+          const startedAt = performance.now();
           const generation = await tab.begin({ viewport, now, colorScheme });
+          flagUnsettled();
+          const recordId = JSON.stringify([id, variant]);
           const running: RunningTest = {
             generation,
             tab,
@@ -259,7 +291,12 @@ export function defineSuite<Options extends SuiteOptions>(
             nameUses: new Map(),
             taken: new Map(),
             pending: new Set(),
+            recordId,
+            startedAt,
+            timeoutMs,
           };
+          beginAttempt(resolveOutDir(), recordId);
+          unsettled.add(running);
           try {
             await testScope.run(running, () => runningTest.run(running, () => runBody(running, body, frames, options)));
           } catch (error) {
@@ -269,7 +306,7 @@ export function defineSuite<Options extends SuiteOptions>(
           }
         };
         // Serial even under `bun test --concurrent`: every test of the file drives its one tab.
-        bunTest.serial(variant ? `${name} (${variant})` : name, run, timeoutWithFaults("testTimeoutMs", TEST_TIMEOUT_MS));
+        bunTest.serial(variant ? `${name} (${variant})` : name, run, timeoutMs);
       }
     }
 
@@ -292,7 +329,7 @@ export function defineSuite<Options extends SuiteOptions>(
         await Promise.allSettled(running.pending);
         failure ??= { error: notAwaited(count) };
       }
-      // A failed test is snapshotted too, so a local check shows what the failing page looked like.
+      // A failed test is snapshotted too, and shows in the build as a failed test with a picture of its page.
       if (running.started === 0) {
         try {
           await snapshot(running, "");
@@ -304,11 +341,32 @@ export function defineSuite<Options extends SuiteOptions>(
       // failed, or an element that never came), and fails a test that otherwise passed after its snapshot.
       const pageErrors = running.tab.pageErrors();
       if (pageErrors && !(failure?.error instanceof Error && failure.error.message.includes(pageErrors))) {
-        if (!failure) throw new Error(pageErrors);
-        const message = failure.error instanceof Error ? failure.error.message : String(failure.error);
-        throw new Error(`${pageErrors}\n\nThe test failed with: ${message}`, { cause: failure.error });
+        if (!failure) failure = { error: new Error(pageErrors) };
+        else {
+          const message = failure.error instanceof Error ? failure.error.message : String(failure.error);
+          failure = { error: new Error(`${pageErrors}\n\nThe test failed with: ${message}`, { cause: failure.error }) };
+        }
       }
+      settle(running, failure);
       if (failure) throw failure.error;
+    }
+
+    /** The one point every test that reaches its end passes: its snapshots, the automatic one included, are
+     *  written by now, and what it throws (if anything) is its verdict. Not for a test bun:test gave up on:
+     *  that one is flagged as timed out, here or by `flagUnsettled`. */
+    function settle(running: RunningTest, failure: { error: unknown } | undefined): void {
+      if (!unsettled.delete(running)) return;
+      const timedOut =
+        running.generation !== tab.generation || performance.now() - running.startedAt >= running.timeoutMs - TIMEOUT_MARGIN_MS;
+      settleAttempt(
+        resolveOutDir(),
+        running.recordId,
+        failure
+          ? { passed: false, message: testFailureMessage(failure.error) }
+          : timedOut
+            ? { passed: false, message: TIMED_OUT }
+            : { passed: true },
+      );
     }
 
     return { describe, beforeEach, test };

@@ -84,7 +84,58 @@ const snapshotMeta = z.object({
   producer: producerSchema.optional(),
   sourcePath: z.string().optional(),
   baselineImage: z.string().optional(),
+  testFailure: z.unknown().optional(),
 });
+
+const MAX_TEST_FAILURE_MESSAGE = 4000;
+// oxlint-disable-next-line no-control-regex -- stripping terminal escapes is the point of this pattern
+const ANSI_ESCAPE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+// oxlint-disable-next-line no-control-regex -- removing control characters is the point of this pattern
+const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+
+/** A snapshot's failed-test marker as the manifest carries it, or undefined when its test passed. Any object
+ *  is a failure (that's how UI Verify reads it); the message is stripped of terminal escapes and control
+ *  characters and capped, as the SDKs write it. */
+function testFailureOf(value: unknown): { message: string } | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const raw: unknown = Reflect.get(value, "message");
+  const clean = typeof raw === "string" ? raw.replace(ANSI_ESCAPE, "").replace(CONTROL_CHARS, "").trim() : "";
+  if (clean === "") return { message: "The test failed." };
+  const capped = clean.slice(0, MAX_TEST_FAILURE_MESSAGE);
+  // A cut between the two halves of a surrogate pair would leave half a character.
+  return { message: /[\uD800-\uDBFF]$/.test(capped) ? capped.slice(0, -1) : capped };
+}
+
+/** Each test's attempts record the capture SDKs keep beside the snapshots (`attempts/`). Machine-local: it is
+ *  left out of the upload and so of the bundle hash. */
+const ATTEMPTS_DIR = "attempts";
+const attemptEntry = z.object({ file: z.string(), failure: z.string().optional() });
+const attemptRecord = z.object({ kept: z.array(attemptEntry), current: z.array(attemptEntry).nullable() });
+
+/** The snapshot files the attempts records say come from failed tests, each with its message: those of every
+ *  test attempt whose runner never gave a verdict (a crashed worker, an interrupted run), and those a failed
+ *  attempt lists, whose own marker another test may have written over. */
+function failedSnapshotFiles(staticDir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  const dir = path.join(staticDir, ATTEMPTS_DIR);
+  if (!fs.existsSync(dir)) return files;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const record = attemptRecord.safeParse(JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")));
+      if (!record.success) continue;
+      for (const entry of record.data.current ?? []) {
+        if (!files.has(entry.file)) files.set(entry.file, entry.failure ?? "The test did not finish.");
+      }
+      for (const entry of record.data.kept) {
+        if (entry.failure !== undefined && !files.has(entry.file)) files.set(entry.file, entry.failure);
+      }
+    } catch {
+      // Not a record this CLI reads: it marks nothing.
+    }
+  }
+  return files;
+}
 
 function readSnapshotMeta(file: string): z.infer<typeof snapshotMeta> {
   try {
@@ -117,12 +168,16 @@ export function finalizeArchiveIfNeeded(staticDir: string): void {
       snapshot: string;
       sourcePath?: string;
       baselineImage?: string;
+      testFailure?: { message: string };
     }
   > = {};
   let producer: ArchiveProducer | undefined;
+  const failedByRecord = failedSnapshotFiles(staticDir);
   for (const file of fs.readdirSync(snapshotsDir)) {
     if (!file.endsWith(".json")) continue;
     const snap = readSnapshotMeta(path.join(snapshotsDir, file));
+    const recorded = failedByRecord.get(path.posix.join("snapshots", file));
+    const testFailure = testFailureOf(snap.testFailure) ?? (recorded === undefined ? undefined : testFailureOf({ message: recorded }));
     entries[snap.id] = {
       id: snap.id,
       type: "story",
@@ -131,6 +186,7 @@ export function finalizeArchiveIfNeeded(staticDir: string): void {
       snapshot: path.join("snapshots", file),
       ...(snap.sourcePath ? { sourcePath: snap.sourcePath } : {}),
       ...(snap.baselineImage ? { baselineImage: snap.baselineImage } : {}),
+      ...(testFailure ? { testFailure } : {}),
     };
     // Every snapshot carries the same producer; take the first seen for the manifest.
     producer ??= snap.producer;
@@ -161,6 +217,32 @@ export function readArchiveProducer(staticDir: string): ArchiveProducer | null {
   } catch {
     return null;
   }
+}
+
+/** The ids of the finalized manifest's entries that come from failed tests, sorted. Empty for a Storybook
+ *  bundle or a manifest that can't be read. */
+export function failedTestCaptures(staticDir: string): string[] {
+  try {
+    const parsed = z
+      .object({ entries: z.record(z.string(), z.object({ testFailure: z.unknown().optional() })) })
+      .safeParse(JSON.parse(fs.readFileSync(path.join(staticDir, "index.json"), "utf8")));
+    if (!parsed.success) return [];
+    return Object.entries(parsed.data.entries)
+      .filter(([, entry]) => testFailureOf(entry.testFailure))
+      .map(([id]) => id)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** The line an upload prints when its archive carries failed tests' captures, or null when it carries none.
+ *  A failed test's capture outlives the test in an archive dir that isn't cleared between runs, so the line
+ *  says how to drop one that's no longer wanted. */
+export function failedTestsLine(ids: string[], archiveDir: string): string | null {
+  if (ids.length === 0) return null;
+  const count = ids.length === 1 ? "1 capture comes" : `${ids.length} captures come`;
+  return `${count} from failed tests: ${ids.join(", ")}. If a test was removed or not re-run, delete ${archiveDir} and run your tests again.`;
 }
 
 /** Whether this `@uiverify/vitest` checks its graph against git (1.6.0+), so a missing graph was withheld
@@ -252,7 +334,14 @@ export async function createBundle(staticDir: string, outPath: string): Promise<
   if (!hasManifestEntries(staticDir)) {
     throw new CaptureOutputError(fs.existsSync(staticDir) ? "nothing_captured" : "missing_dir", nothingToUploadMessage(staticDir));
   }
-  await create({ gzip: true, file: outPath, cwd: staticDir }, ["."]);
+  const archive = !isStorybookStaticDir(staticDir);
+  await create({ gzip: true, file: outPath, cwd: staticDir, filter: (entry) => !(archive && isAttemptsPath(entry)) }, ["."]);
+}
+
+/** Whether a tar entry path (`./attempts/...`) lies in the SDKs' machine-local attempts records. */
+function isAttemptsPath(entry: string): boolean {
+  const [first, second] = entry.split(/[\\/]/);
+  return (first === "." ? second : first) === ATTEMPTS_DIR;
 }
 
 const SCREENSHOT_FORMAT_VERSION = 1;

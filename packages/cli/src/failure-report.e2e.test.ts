@@ -148,6 +148,45 @@ describe("failure report, end to end", () => {
     expect(server.received).toHaveLength(0);
   });
 
+  /** Catches a dirty local `--auto-accept-changes` refusal being reported: its message names repo files. */
+  it("sends nothing for a local auto-accept refused on a dirty checkout", async () => {
+    const server = await recordingServer({ answer: true });
+    cleanups.push(server.close);
+    const cwd = repo();
+    fs.writeFileSync(path.join(cwd, "README.md"), "web\n");
+    execFileSync("git", ["add", "README.md"], { cwd, stdio: "ignore" });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "readme"], { cwd, stdio: "ignore" });
+    fs.writeFileSync(path.join(cwd, "secret-plan.ts"), "export {};\n");
+    fs.mkdirSync(path.join(cwd, "storybook-static"));
+    fs.writeFileSync(path.join(cwd, "storybook-static", "index.html"), "<html></html>");
+    const res = await runCli(
+      ["upload", "--static-dir", "storybook-static", "--working-directory", cwd, "--auto-accept-changes"],
+      { UIVERIFY_API_KEY: KEY, UIVERIFY_API_URL: server.url, BRANCH: "main" },
+    );
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("--auto-accept-changes needs a clean checkout");
+    expect(res.stderr).toContain("secret-plan.ts");
+    expect(res.stderr).not.toContain("Reporting this failure");
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(server.received).toHaveLength(0);
+  });
+
+  /** Catches a branch refusal sending no report, or one filed as a generic git failure. */
+  it("reports a detached checkout that names no branch under git, as no_branch", async () => {
+    const server = await recordingServer({ answer: true });
+    cleanups.push(server.close);
+    const cwd = repo();
+    execFileSync("git", ["checkout", "-q", "--detach"], { cwd, stdio: "ignore" });
+    const res = await runCli(["upload", "--static-dir", "storybook-static", "--working-directory", cwd], {
+      UIVERIFY_API_KEY: KEY,
+      UIVERIFY_API_URL: server.url,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("can't tell which branch this build is for");
+    await waitFor(() => server.received.length > 0, 10_000);
+    expect(JSON.parse(server.received[0]?.body ?? "{}")).toMatchObject({ stage: "git", errorClass: "no_branch" });
+  });
+
   it("reports a missing key under auth, without an Authorization header", async () => {
     const server = await recordingServer({ answer: true });
     cleanups.push(server.close);

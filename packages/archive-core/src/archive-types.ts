@@ -96,6 +96,14 @@ export interface ArchivedSnapshot {
   /** The SDK that wrote this snapshot. Stamped per-snapshot (not once) so the manifest pass can read it
    *  without a shared file that parallel test workers would race on. Absent on a pre-stamp archive. */
   producer?: ArchiveProducer;
+  testFailure?: TestFailure;
+}
+
+/** The test attempt that wrote this snapshot failed. UI Verify reports the snapshot as a failed test (with
+ *  this message) and never compares it or saves it as a baseline. Absent when the test passed, and from older
+ *  SDKs. */
+export interface TestFailure {
+  message: string;
 }
 
 /** A snapshot as the SDK assembles it, resources still carrying their bytes. `writeSnapshot` turns it
@@ -117,6 +125,8 @@ export interface ArchiveIndexEntry {
   /** The snapshot's `baselineImage`, lifted at manifest time because UI Verify reads only `index.json` at
    *  ingest. */
   baselineImage?: string;
+  /** The snapshot's `testFailure`, lifted for the same reason. */
+  testFailure?: TestFailure;
 }
 
 /** An archive bundle's manifest (`index.json`): every captured state in the build, by id. */

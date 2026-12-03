@@ -2,9 +2,10 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import type { BuildStatus, IngestClient, OpenComments, RegisterBody, UploadedBody } from "./client";
 import type { HistoryOutcome, HistoryStepInput } from "./history";
 import type { ClientDeltaEntry, GitMeta } from "./git";
-import type { BundleGraph } from "./skip";
+import { type BundleGraph, planSkip } from "./skip";
 import type { UploadProgress } from "./failure-report";
 import { MAX_HISTORY_LINKS } from "./history";
+import { RefusalError } from "./refusal";
 import { historyLines, projectLine, runUpload, type UploadDeps, type UploadOptions } from "./upload";
 
 interface CallLog {
@@ -104,6 +105,8 @@ function deps(
     /** The register response's `fetchHistory`. */
     fetchHistory?: boolean;
     producer?: { name: string; version: string } | null;
+    /** The archive's failed-tests line. Default: none. */
+    failedTestsLine?: string;
     deltaBases?: string[];
     delta?: (bases: string[], head: string) => Record<string, ClientDeltaEntry>;
     /** What the bundle offers skip-unchanged. Default: a Storybook built without --stats-json. */
@@ -155,6 +158,7 @@ function deps(
     },
     // Default: a Storybook upload (no capture SDK); archive tests pass a producer.
     readProducer: () => opts.producer ?? null,
+    failedTestsLine: () => opts.failedTestsLine ?? null,
     bundleGraph: () => opts.graph ?? "storybook-no-graph",
     tmpFile: () => "/tmp/bundle.tgz",
     log: (m) => lines?.push(m),
@@ -378,7 +382,67 @@ describe("runUpload", () => {
     await runUpload({ staticDir: "/sb" }, deps(log, ["passed"], lines, { graph, deltaBases: ["a".repeat(40)] }));
     expect(log.register?.onlyChanged).toBe(false);
     expect(log.deltaForBases).toBeUndefined();
-    expect(lines.filter((l) => l.startsWith("Every ") && l.includes(fix))).toHaveLength(1);
+    expect(lines.filter((l) => l.startsWith("Every ") && l.includes(fix))).toHaveLength(2);
+  });
+
+  const changedWithSummary: FakeStatus = {
+    status: "changed",
+    total: 3,
+    changed: 1,
+    failed: 0,
+    summary: {
+      aiReview: { regressions: 0, intended: 0, reviewed: 0 },
+      changedStories: [],
+      changedStoriesTruncated: { shown: 0, total: 1 },
+      failedStories: [],
+    },
+  };
+
+  /** Would catch: the notice printed only right after bundling, where minutes of progress lines bury it
+   *  from an agent reading the log's tail, or a closing line copied by hand that drifts from the early one
+   *  (an exact match of `planSkip`'s text then finds only one line). */
+  it.each<BundleGraph>(["storybook-no-graph", "vitest-no-graph", "vitest-graph-withheld", "unchecked-graph"])(
+    "repeats the no-graph notice as the last line, after the verdict and the agent handoff (%s)",
+    async (graph) => {
+      const notice = planSkip("default", graph).notice;
+      expect(notice).not.toBeNull();
+      for (const status of [changedWithSummary, { status: "passed", total: 3, changed: 0, failed: 0 }]) {
+        const lines: string[] = [];
+        await runUpload(
+          { staticDir: "/sb", appUrl: "https://uiverify.example.com" },
+          deps({ statusPolls: 0 }, [status], lines, { graph }),
+        );
+        const at = lines.flatMap((l, i) => (l === notice ? [i] : []));
+        expect(at).toHaveLength(2);
+        expect(at[0]).toBe(lines.indexOf("Bundling Storybook…") + 1);
+        expect(at[1]).toBe(lines.length - 1);
+        expect(at[1]).toBeGreaterThan(lines.findIndex((l) => l.startsWith("Build b1 finished:")));
+        if (status === changedWithSummary) expect(at[1]).toBeGreaterThan(lines.indexOf("Review: https://uiverify.example.com/builds/b1"));
+      }
+    },
+  );
+
+  /** Would catch: the graph advice displacing the line an agent must act on: a blocked build's "don't
+   *  retry", a whole-build failure's reason, or a skipped rebuild that rendered nothing. */
+  it("prints the no-graph notice only once on a blocked, a skipped or a whole-build-failed run", async () => {
+    const notice = planSkip("default", "storybook-no-graph").notice;
+    const runs: { statuses: FakeStatus[]; skippedBuildNumber?: number; last: (l: string) => boolean }[] = [
+      { statuses: [{ status: "blocked", total: 3 }], last: (l) => l.startsWith("Review: ") },
+      { statuses: [], skippedBuildNumber: 42, last: (l) => l.startsWith("Skipping rebuild of already-passed build #42") },
+      {
+        statuses: [{ status: "failed", failureReason: "The upload has no index.json at its root." }],
+        last: (l) => l === "Reason: The upload has no index.json at its root.",
+      },
+    ];
+    for (const run of runs) {
+      const lines: string[] = [];
+      await runUpload(
+        { staticDir: "/sb", appUrl: "https://uiverify.example.com" },
+        deps({ statusPolls: 0 }, run.statuses, lines, { graph: "storybook-no-graph", skippedBuildNumber: run.skippedBuildNumber }),
+      );
+      expect(lines.filter((l) => l === notice)).toHaveLength(1);
+      expect(run.last(lines[lines.length - 1] ?? "")).toBe(true);
+    }
   });
 
   /** Would catch: `--render-all` still carrying stories, or still letting the same-commit rebuild shortcut
@@ -531,6 +595,14 @@ describe("runUpload", () => {
     );
     expect(log.register?.sdkName).toBe("@uiverify/playwright");
     expect(log.register?.sdkVersion).toBe("1.2.3");
+  });
+
+  it("prints the line naming an archive's captures from failed tests, once", async () => {
+    const log: CallLog = { statusPolls: 0 };
+    const lines: string[] = [];
+    const line = "1 capture comes from failed tests: a. If a test was removed or not re-run, delete out and run your tests again.";
+    await runUpload({ staticDir: "/archive" }, deps(log, ["passed"], lines, { failedTestsLine: line }));
+    expect(lines.filter((l) => l === line)).toHaveLength(1);
   });
 
   it("sends no SDK identity for a Storybook upload (no capture SDK)", async () => {
@@ -851,6 +923,64 @@ describe("runUpload history and push", () => {
       `Couldn't record this build's git history for baseline matching (${reason}). Set \`fetch-depth: 0\` on your checkout so baselines follow your branch's commits.`,
     ]);
     expect(await linesFor(false)).toEqual([`Couldn't record this build's git history for baseline matching (${reason}).`]);
+  });
+});
+
+describe("runUpload dirty local auto-accept", () => {
+  const local = {};
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const at = (d: UploadDeps, env: NodeJS.ProcessEnv): UploadDeps => ({ ...d, env, gitMeta: () => ({ ...d.gitMeta(), commitSha: sha }) });
+
+  /** Would catch: a local auto-accept from a dirty checkout accepting what isn't in the commit it records, or the
+   *  refusal coming after bundling or registering. */
+  it("refuses before bundling and registering, naming the files", async () => {
+    const log: CallLog = { statusPolls: 0 };
+    let bundled = false;
+    const lines: string[] = [];
+    const d = { ...at(deps(log, ["passed"], lines, { uncommitted: ["src/a.ts", "b.ts", "c.ts", "d.ts"] }), local), createBundle: async () => { bundled = true; } };
+    const run = runUpload({ staticDir: "/sb", autoAcceptChanges: true }, d);
+    await expect(run).rejects.toThrow(RefusalError);
+    // Stashing alone leaves the bundle built from the dirty tree, so the hint says to rebuild.
+    expect(lines).toContain(
+      "Commit the changes and rerun, or stash them (`git stash -u`, which takes untracked files too) and rebuild before rerunning. Without --auto-accept-changes the build waits for a person to review it.",
+    );
+    await expect(run).rejects.toThrow(`--auto-accept-changes needs a clean checkout: 4 files differ from commit ${sha} (src/a.ts, b.ts, c.ts, and 1 more)`);
+    await run.catch((e: unknown) => expect(e instanceof RefusalError ? e.report : undefined).toBeNull());
+    expect(bundled).toBe(false);
+    expect(log.register).toBeUndefined();
+  });
+
+  /** Would catch: a checkout git couldn't read being told to commit changes it may not have. */
+  it("refuses when git can't say, without telling it to commit, and for a screenshot upload", async () => {
+    const lines: string[] = [];
+    await expect(runUpload({ staticDir: "/sb", autoAcceptChanges: true }, at(deps({ statusPolls: 0 }, ["passed"], lines, { uncommitted: null }), local))).rejects.toThrow(
+      "--auto-accept-changes needs a clean checkout, and git couldn't say whether this one is clean",
+    );
+    expect(lines).toContain("Without --auto-accept-changes the build waits for a person to review it.");
+    expect(lines.some((l) => l.startsWith("Commit the changes"))).toBe(false);
+    await expect(
+      runUpload({ staticDir: "/shots", autoAcceptChanges: true, screenshots: true }, at(deps({ statusPolls: 0 }, ["passed"], [], { uncommitted: ["x.png"] }), local)),
+    ).rejects.toThrow("1 file differs from commit");
+  });
+
+  /** Would catch: the refusal reaching CI (where a dirty checkout is the build's own output) or a clean or
+   *  flagless local run. */
+  it.each([
+    ["a clean local checkout", local, [], true],
+    ["CI", { CI: "true" }, ["src/a.ts"], true],
+    ["CodeBuild", { CODEBUILD_BUILD_ID: "x" }, ["src/a.ts"], true],
+    ["a local run without the flag", local, ["src/a.ts"], false],
+  ] as const)("registers %s as today", async (_name, env, uncommitted, autoAcceptChanges) => {
+    const log: CallLog = { statusPolls: 0 };
+    await runUpload({ staticDir: "/sb", autoAcceptChanges }, at(deps(log, ["passed"], [], { uncommitted: [...uncommitted] }), env));
+    expect(log.register?.autoAcceptChanges).toBe(autoAcceptChanges);
+  });
+
+  it("doesn't read the working tree for a check", async () => {
+    let read = false;
+    const d = { ...at(deps({ statusPolls: 0 }, ["passed"]), local), workingTreeChanges: () => { read = true; return []; } };
+    await runUpload({ staticDir: "/sb", preview: true, previewTargets: ["a"] }, d);
+    expect(read).toBe(false);
   });
 });
 

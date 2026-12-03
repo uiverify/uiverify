@@ -21,6 +21,10 @@ from CI:
 A `changed` verdict exits 0 — it's the expected result to review, not a gate. Only a real `failed`/`blocked`
 or an operational error exits non-zero.
 
+If it stops with `can't tell which branch this build is for`, the checkout is a detached HEAD (a worktree
+created detached, a rebase in progress): create a branch (`git switch -c <name>`) or set `BRANCH`, then
+rerun. Mid-rebase git won't create a branch, so set `BRANCH` to the branch being rebased.
+
 A **`blocked`** build was paused at the team's snapshot allowance or billing check before rendering
 anything. **Stop and relay what the CLI printed to the user**, who has to act on it. Don't re-run
 `check` until the user has resolved the block the way that output says: until then every re-run is

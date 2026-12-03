@@ -86,8 +86,8 @@ highest-value determinism step here — do it first (step 1), and most component
 
 ## The one Vitest-specific trap: capture before the component settled
 
-The auto-snapshot fires at the **end of every test** (a failed one too, so a broken component shows up as a
-visual change rather than vanishing from the build), and `takeSnapshot()` fires **the moment you call it**. If the component is still resolving a promise, running a transition, or hasn't rendered its
+The auto-snapshot fires at the **end of every test** (a failed one too: it shows in the build as a failed test
+with its error and a picture of the page, never as a change to accept), and `takeSnapshot()` fires **the moment you call it**. If the component is still resolving a promise, running a transition, or hasn't rendered its
 data yet, you archive a half-rendered frame. Drive it to its final state first — await your render
 helper, wait for the content to appear, then let the test end (or call `takeSnapshot()`):
 

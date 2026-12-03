@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { settleAttempt, testFailureMessage } from "@uiverify/archive-core";
 import { type GraphModuleLike, buildPreviewStats } from "./preview-stats";
 import { type GitState, type RunStats, checkSources, droppedTestsLine, readGitState } from "./source-check";
 
@@ -45,6 +46,26 @@ interface VitestLike {
 interface TestModuleLike {
   moduleId?: string;
   project?: ProjectLike;
+}
+
+/** The public `TestCase` shape `onTestCaseResult` receives, once Vitest's verdict on the test is final. */
+interface TestCaseLike {
+  id?: string;
+  result?(): { state?: string; errors?: readonly unknown[] };
+}
+
+/** Apply Vitest's final verdict to the test's last attempt (`attempts.ts` in archive-core). Only here is it
+ *  final: `finishTest` runs in `onTestFinished`, before `aroundEach` hooks and their fixtures finish (which
+ *  can still fail the test) and before `test.fails` flips the outcome. A run that never gets here leaves the attempt
+ *  unsettled, which the manifest builders list as failed. */
+export function settleTestCase(outDir: string, testCase: TestCaseLike): void {
+  const result = testCase.result?.();
+  if (!testCase.id || !result || result.state === "pending") return;
+  settleAttempt(
+    outDir,
+    testCase.id,
+    result.state === "failed" ? { passed: false, message: testFailureMessage(result.errors?.[0]) } : { passed: true },
+  );
 }
 
 function collectModules(map: ModuleMapLike | undefined, out: GraphModuleLike[]): void {
@@ -142,6 +163,13 @@ export function graphReporter(outDir: string) {
   const reporter = {
     onInit(ctx: VitestLike) {
       vitest = ctx;
+    },
+    onTestCaseResult(testCase: TestCaseLike) {
+      try {
+        settleTestCase(outDir, testCase);
+      } catch (err) {
+        console.warn("[uiverify] could not record a test's result in the archive:", err);
+      }
     },
     onTestRunEnd(testModules?: readonly TestModuleLike[]) {
       try {

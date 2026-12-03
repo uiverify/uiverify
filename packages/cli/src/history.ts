@@ -619,6 +619,9 @@ async function readRunBaseIn(cwd: string, commit: string, run: ForkRun, timeoutM
 
 // ---- The upload's history fields ---------------------------------------------------------------------------
 
+/** Why a shallow checkout that wasn't asked to fetch its history sends none. */
+const SHALLOW_CHECKOUT = "the checkout is a shallow clone";
+
 export interface HistoryStepInput {
   offered: string[];
   commit: string;
@@ -646,8 +649,9 @@ export interface HistoryOutcome {
 /**
  * The upload's history fields. `ancestorShas` keeps its old meaning (the checkout's own history: empty on a
  * shallow checkout or a failed walk, else the contained offered commits in offer order), so a fetched history
- * never reaches the resolver that reads it. Skipped, with nothing sent, when nothing needs the history or a
- * shallow checkout wasn't asked to fetch. Never throws.
+ * never reaches the resolver that reads it. Skipped, with nothing sent, when nothing needs the history; a shallow
+ * checkout that wasn't asked to fetch sends the reason it has none, and no read, so the read mode stays "not
+ * attempted". Never throws.
  */
 export async function historyStep(cwd: string, input: HistoryStepInput): Promise<HistoryOutcome> {
   if (input.offered.length === 0 && input.pushBefore === null) return { ancestorShas: [], shallow: false };
@@ -655,7 +659,7 @@ export async function historyStep(cwd: string, input: HistoryStepInput): Promise
   // The root, so a relative remote path resolves as it does for the checkout's own git.
   const root = repoRoot(cwd) ?? cwd;
   const shallow = isShallowRepo(root);
-  if (shallow && !input.fetchHistory) return { ancestorShas: [], shallow };
+  if (shallow && !input.fetchHistory) return { ancestorShas: [], history: { unavailable: SHALLOW_CHECKOUT }, shallow };
   let read: HistoryRead;
   try {
     read = await readHistory(root, input.commit, { shallow, budgetMs: input.budgetMs });

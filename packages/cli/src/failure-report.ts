@@ -7,11 +7,13 @@ import { type ArchiveProducer, CaptureOutputError, isStorybookStaticDir } from "
 import { type RemoteRepos, isCi } from "./git";
 import { type LoginEnding, LoginGoneError } from "./login-errors";
 import { redact } from "./redact";
+import { RefusalError } from "./refusal";
 import { HttpStatusError } from "./retry";
 
 /**
  * When `upload` or `check` fails before its build reaches UI Verify, a short report goes to
- * `POST /api/ingest/failure-report`, so a setup that never produced a build still leaves a trace; a `login`
+ * `POST /api/ingest/failure-report`, so a setup that never produced a build still leaves a trace (a `RefusalError`
+ * with no `report`, such as a local auto-accept refused for a dirty checkout, sends none); a `login`
  * that ends without signing in sends one to `POST /api/cli/login/failure` (no free text at all). It
  * carries no code, no file contents, no path outside the repo and no environment values but, when signed in,
  * the repository's name (which CI env can supply); `message` is the only free text and goes through
@@ -33,6 +35,7 @@ export type ErrorClass =
   | "network"
   | "timeout"
   | "git_failed"
+  | "no_branch"
   | "missing_dir"
   | "nothing_captured"
   | "unreadable_capture"
@@ -168,6 +171,7 @@ export function classifyFailure(stage: Stage, err: unknown, sanitize: (text: str
   if (err instanceof CaptureOutputError) {
     return { stage: "capture", errorClass: err.errorClass, message: sanitize(err.reportMessage ?? err.message) };
   }
+  if (err instanceof RefusalError && err.report) return { ...err.report, message: sanitize(err.message) };
   if (err instanceof LoginGoneError) return { stage: "auth", errorClass: "login_invalid", message: sanitize(err.message) };
   if (err instanceof HttpStatusError) {
     const auth = err.status === 401 && stage === "register";

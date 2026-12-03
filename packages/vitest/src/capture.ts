@@ -34,7 +34,9 @@ const PRODUCER = { name: pkg.name, version: pkg.version };
  *  `commands` from, so they are typed. */
 declare module "vitest/internal/browser" {
   interface BrowserCommands {
-    __uiverifyWriteSnapshot: (snapshot: CapturedSnapshot) => Promise<void>;
+    __uiverifyWriteSnapshot: (snapshot: CapturedSnapshot, testIds: string[]) => Promise<void>;
+    __uiverifyBeginAttempt: (testId: string, continuesPassed: boolean) => Promise<void>;
+    __uiverifyFlagAttempt: (testId: string, message: string) => Promise<void>;
     __uiverifyFetchResource: (url: string) => Promise<FetchedResource>;
     __uiverifyWatchNetwork: (href: string) => Promise<number | null>;
     __uiverifyWaitForNetworkIdle: (
@@ -147,7 +149,8 @@ export async function capture(
   };
 }
 
-/** Hand a captured snapshot to the Node command that writes it into the archive. */
-export function writeCaptured(snapshot: CapturedSnapshot): Promise<void> {
-  return commands.__uiverifyWriteSnapshot(snapshot);
+/** Hand a captured snapshot to the Node command that writes it into the archive, listed in the attempts
+ *  record of each of `testIds`. */
+export function writeCaptured(snapshot: CapturedSnapshot, testIds: string[]): Promise<void> {
+  return commands.__uiverifyWriteSnapshot(snapshot, testIds);
 }

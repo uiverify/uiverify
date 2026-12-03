@@ -87,9 +87,15 @@ const hookRegistry = isHookRegistry(runnerApi) ? runnerApi : undefined;
 const hookedTests = new WeakSet<object>();
 
 type TestContext = {
-  task: { suite?: object; file?: object; concurrent?: boolean; result?: { state?: string } };
+  task: { suite?: object; file?: object; concurrent?: boolean; fails?: boolean; result?: { state?: string } };
   onTestFinished(fn: () => unknown): void;
 };
+
+/** The test's first error, which its snapshots carry when it failed. */
+function firstError(task: { result?: { errors?: { message?: unknown }[] } }): string | undefined {
+  const message = task.result?.errors?.[0]?.message;
+  return typeof message === "string" ? message : undefined;
+}
 
 /** Install the automatic snapshot as the first `afterEach` to run for this test, so it captures the page
  *  as the test body left it. Every other `afterEach` is teardown (testing-library's automatic `cleanup`, an
@@ -107,7 +113,7 @@ function captureBeforeOtherHooks(registry: HookRegistry, ctx: TestContext): void
   const hooks = suite ? registry.getSuiteHooks(suite) : undefined;
   const afterEachHooks: unknown = typeof hooks === "object" && hooks ? Reflect.get(hooks, "afterEach") : undefined;
   if (!isHookList(afterEachHooks)) return;
-  const hook = () => captureEndOfTest(ctx.task.result?.state !== "fail", !globalAutoDisabled());
+  const hook = () => captureEndOfTest(ctx.task, ctx.task.result?.state !== "fail", !globalAutoDisabled());
   if (order === "list") afterEachHooks.unshift(hook);
   else afterEachHooks.push(hook);
   // Removed once every hook has run: under "list" the runner iterates this very array, so removing it
@@ -129,7 +135,7 @@ beforeEach(async (ctx) => {
   // otherwise bake a 1px-shifted position that settling after render can't undo. The test's CSS is
   // already imported by now (module load precedes beforeEach), so the @font-faces are registered.
   await preloadFonts();
-  beginTest(ctx.task);
+  await beginTest(ctx.task);
   await beginNetworkTest();
   if (hookRegistry) captureBeforeOtherHooks(hookRegistry, ctx);
   // Written once every `afterEach` has run, so a hook that takes a snapshot of its own, or calls
@@ -140,7 +146,11 @@ beforeEach(async (ctx) => {
   if (ctx.task.concurrent) concurrentRunning++;
   ctx.onTestFinished(async () => {
     try {
-      await finishTest(ctx.task.result?.state !== "fail", ctx.task.concurrent);
+      await finishTest(ctx.task, ctx.task.result?.state !== "fail", {
+        concurrent: ctx.task.concurrent,
+        expectedToFail: ctx.task.fails,
+        error: firstError(ctx.task),
+      });
     } finally {
       if (ctx.task.concurrent) concurrentRunning--;
       if (concurrentRunning === 0) await parkPointer();
@@ -153,5 +163,11 @@ beforeEach(async (ctx) => {
 // the default "stack" order runs after any `afterEach` the test file registered.
 afterEach(async (ctx) => {
   if (hookedTests.has(ctx.task)) return;
-  await captureEndOfTest(ctx.task.result?.state !== "fail", !globalAutoDisabled(), ctx.task.concurrent, hookWaitLimit(server.config.hookTimeout));
+  await captureEndOfTest(
+    ctx.task,
+    ctx.task.result?.state !== "fail",
+    !globalAutoDisabled(),
+    ctx.task.concurrent,
+    hookWaitLimit(server.config.hookTimeout),
+  );
 });

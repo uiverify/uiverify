@@ -394,13 +394,15 @@ await readHistory(${JSON.stringify(co)}, ${JSON.stringify(sha(N))}, { shallow: t
   });
 
   /** Would catch: a shallow checkout fetching although the server didn't ask (the flag is the only way to stop
-   *  the new per-build cost), or sending a history nobody asked for. */
-  it("fetches nothing and sends no history when the server didn't ask", async () => {
+   *  the new per-build cost), sending a history nobody asked for, or skipping silently so the server can't say why the
+   *  build has none (watched: with the early return sending nothing, this fails on the missing reason). */
+  it("fetches nothing and says why it sent no history when the server didn't ask", async () => {
     const co = actionsCheckout(root, url, sha(N), { name: "co-not-asked" });
     const shim = gitShim(root);
     try {
       const out = await historyStep(co, { offered: offered(), commit: sha(N), fetchHistory: false, pushBefore: null });
-      expect(out).toEqual({ ancestorShas: [], shallow: true });
+      expect(out).toEqual({ ancestorShas: [], history: { unavailable: "the checkout is a shallow clone" }, shallow: true });
+      expect(out.historyRead).toBeUndefined();
       expect(shim.log().filter((l) => l.includes("fetch"))).toEqual([]);
     } finally {
       shim.restore();

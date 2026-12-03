@@ -5,6 +5,7 @@ import type { CaptureShape, IngestClient, RegisteredProject, UploadedBody } from
 import type { UploadProgress } from "./failure-report";
 import { type ClientDeltaEntry, type ForkRunFacts, type GitMeta, outputMayBePublic } from "./git";
 import { type ForkRun, type ForkRunMissed, type HistoryOutcome, type HistoryStepInput, fitUploadedBody } from "./history";
+import { RefusalError } from "./refusal";
 import { type BundleGraph, type SkipMode, planSkip } from "./skip";
 import { formatOpenComments, formatVerdictSummary } from "./summary";
 
@@ -79,6 +80,9 @@ export interface UploadDeps {
   /** The capture SDK that produced the bundle, read from the finalized manifest after `createBundle`.
    *  Injected so the flow is unit-tested without a real archive; null for a Storybook upload. */
   readProducer: (staticDir: string) => ArchiveProducer | null;
+  /** The line naming the archive's captures from failed tests (`failedTestsLine`), or null when it has none,
+   *  read after `createBundle`. */
+  failedTestsLine: (staticDir: string) => string | null;
   /** What the built bundle offers skip-unchanged (`bundleGraph`), read after `createBundle`. */
   bundleGraph: (staticDir: string, producer: ArchiveProducer | null) => BundleGraph;
   tmpFile: () => string;
@@ -86,6 +90,8 @@ export interface UploadDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Updated as the run moves through its steps, so a failure can be reported with the step it failed at. */
   progress?: UploadProgress;
+  /** The environment the run reads (default `process.env`), injected so tests don't inherit the CI they run in. */
+  env?: NodeJS.ProcessEnv;
 }
 
 // `blocked` (paused at the snapshot allowance or billing check) never renders and never advances, so from the poll's
@@ -106,6 +112,21 @@ export function projectLine(project: RegisteredProject): string {
   return project.url ? `${what}: ${project.url}` : what;
 }
 
+/** The first three files, then how many more. */
+function fileList(files: string[]): string {
+  const more = files.length > 3 ? `, and ${files.length - 3} more` : "";
+  return `${files.slice(0, 3).join(", ")}${more}`;
+}
+
+/** Why a local `--auto-accept-changes` stops: what it would accept isn't the commit it records. The full sha,
+ *  so it reads as a sha wherever it is shown. */
+function dirtyRefusal(uncommitted: string[] | null, commitSha: string): string {
+  const lead = "--auto-accept-changes needs a clean checkout";
+  if (uncommitted === null) return `${lead}, and git couldn't say whether this one is clean`;
+  const count = uncommitted.length === 1 ? "1 file differs" : `${uncommitted.length} files differ`;
+  return `${lead}: ${count} from commit ${commitSha} (${fileList(uncommitted)})`;
+}
+
 export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<{ buildId: string; status?: string }> {
   // The story list is no longer read here — the server enumerates it (and the per-story render
   // params) from the uploaded bundle.
@@ -119,6 +140,18 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
     deps.log(`Preview check - rendering ${targets.length} target(s): ${targets.join(", ")}`);
   }
 
+  // Read before bundling, which can't change the answer: the upload dir is outside the pathspec.
+  const env = deps.env ?? process.env;
+  const reportsCheckout = !opts.preview && !opts.screenshots;
+  const refusesDirty = Boolean(opts.autoAcceptChanges) && !outputMayBePublic(env);
+  const uncommitted = reportsCheckout || refusesDirty ? deps.workingTreeChanges(meta.commitSha) : [];
+  if (refusesDirty && (uncommitted === null || uncommitted.length > 0)) {
+    const review = "Without --auto-accept-changes the build waits for a person to review it.";
+    // Not "stash and rerun": the bundle on disk was built from the dirty tree, so it would still upload the edits.
+    deps.log(uncommitted === null ? review : `Commit the changes and rerun, or stash them (\`git stash -u\`, which takes untracked files too) and rebuild before rerunning. ${review}`);
+    throw new RefusalError(dirtyRefusal(uncommitted, meta.commitSha), null);
+  }
+
   const tgz = deps.tmpFile();
   const bundled = opts.screenshots ? "screenshots" : deps.isStorybook(opts.staticDir) ? "Storybook" : "capture archive";
   deps.log(`Bundling ${bundled}…`);
@@ -128,6 +161,8 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
   // Read after createBundle: it finalizes the archive manifest (index.json), which carries the producer.
   const producer = deps.readProducer(opts.staticDir);
   progress.producer = producer;
+  const failedTests = deps.failedTestsLine(opts.staticDir);
+  if (failedTests) deps.log(failedTests);
   const skipMode = opts.preview ? "render-all" : (opts.skip ?? "default");
   const plan = planSkip(skipMode, opts.screenshots ? null : deps.bundleGraph(opts.staticDir, producer));
   if (plan.notice) deps.log(plan.notice);
@@ -135,17 +170,13 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
   // The checkout's edits that aren't in the commit went into the bundle as surely as the commit did. The
   // server diffs from them, and doesn't record a build made with them as a reference point for skipping.
   // A preview never becomes a reference point and a screenshot upload has no graph to skip with, so
-  // neither needs the git work.
-  const reportsCheckout = !opts.preview && !opts.screenshots;
-  const uncommitted = reportsCheckout ? deps.workingTreeChanges(meta.commitSha) : [];
+  // neither reports them (a local auto-accept still read them above, to refuse a dirty checkout).
   const uncommittedChanges = reportsCheckout ? uncommitted === null || uncommitted.length > 0 : undefined;
   if (reportsCheckout && uncommitted === null) {
     deps.log("Could not read uncommitted changes from git, so later builds won't skip stories based on this one.");
   } else if (reportsCheckout && uncommitted !== null && uncommitted.length > 0) {
-    const shown = uncommitted.slice(0, 3).join(", ");
-    const more = uncommitted.length > 3 ? `, and ${uncommitted.length - 3} more` : "";
     deps.log(
-      `${uncommitted.length} file(s) differ from commit ${meta.commitSha.slice(0, 7)} (${shown}${more}): what they affect renders, and later builds won't skip stories based on this one.`,
+      `${uncommitted.length} file(s) differ from commit ${meta.commitSha.slice(0, 7)} (${fileList(uncommitted)}): what they affect renders, and later builds won't skip stories based on this one.`,
     );
   }
 
@@ -194,7 +225,7 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
     sdkName: producer?.name,
     sdkVersion: producer?.version,
     bundleContentHash,
-    ci: outputMayBePublic(process.env),
+    ci: outputMayBePublic(env),
     push,
   });
 
@@ -312,6 +343,10 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
           : undefined;
         for (const line of formatVerdictSummary(s.summary, buildUrl, agent)) deps.log(line);
       }
+      // Again at the end, where an agent reading the log's tail sees it: the first one is minutes of
+      // progress lines up. Not after a build that failed as a whole, whose reason is the thing to fix.
+      const failedAsWhole = s.status === "failed" && Boolean(s.failureReason);
+      if (plan.notice && !failedAsWhole) deps.log(plan.notice);
       return { buildId, status: s.status };
     }
     await sleep(POLL_INTERVAL_MS);

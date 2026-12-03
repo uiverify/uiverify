@@ -315,6 +315,40 @@ describe("a run with failing tests", () => {
   });
 });
 
+describe("a run whose tests fail after writing snapshots", () => {
+  let run: Run;
+  beforeAll(async () => {
+    run = await runFixture("flagged.visual.ts");
+  }, E2E_TIMEOUT_MS);
+  const failureOf = (name: string) => run.index.entries[`flagged.visual.ts > Flagged > ${name}`]?.testFailure;
+
+  test("a passing test's snapshot is not flagged", () => {
+    expect(run.index.entries["flagged.visual.ts > Flagged > passes"]).toBeDefined();
+    expect(failureOf("passes")).toBeUndefined();
+    expect(failureOf("runs after a timed-out test")).toBeUndefined();
+  });
+
+  /** Catches the flag decided when the snapshot is written: the page error that fails the test comes after. */
+  test("a test that fails only on a page error flags its snapshot", () => {
+    expect(failureOf("fails only on a page error after its snapshot::before the click")).toEqual({
+      message: expect.stringContaining("a click handler broke"),
+    });
+  });
+
+  /** Catches a body that returns after bun:test timed it out settling as a pass. */
+  test("a timed-out test flags its manual snapshot", () => {
+    expect(failureOf("times out after a snapshot, then returns::before the timeout")).toEqual({
+      message: "The test timed out.",
+    });
+  });
+
+  /** Catches a body that never settles leaving its snapshot unflagged: nothing of that test runs again. */
+  test("a body that hangs past its timeout flags its snapshot", () => {
+    const id = "flagged.visual.ts > Flagged > hangs past its timeout after a snapshot::before hanging";
+    expect(run.snapshots.get(id)?.testFailure).toEqual({ message: "The test timed out." });
+  });
+});
+
 describe("a run whose tests time out, or whose browser calls hang or fail", () => {
   let run: Run;
   beforeAll(async () => {

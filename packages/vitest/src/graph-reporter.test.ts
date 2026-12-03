@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { type GraphModuleLike, unionStats } from "./preview-stats";
 import type { RunStats } from "./source-check";
-import { buildStatsFromRun, emitModuleGraph, ensureGraphReporter, graphReporter } from "./graph-reporter";
+import { beginAttempt, snapshotFileName, writeSnapshot } from "@uiverify/archive-core";
+import { buildStatsFromRun, emitModuleGraph, ensureGraphReporter, graphReporter, settleTestCase } from "./graph-reporter";
 
 /** A minimal fake of the Vitest shape `buildStatsFromRun` reads: a project whose browser Vite server
  *  exposes a `client` environment module graph via `idToModuleMap.forEach`. */
@@ -183,5 +184,40 @@ describe("ensureGraphReporter", () => {
     const vitest = { config: { reporters: [graphReporter("/a")] as unknown[] } };
     ensureGraphReporter(vitest, "/b");
     expect(vitest.config.reporters).toHaveLength(2);
+  });
+});
+
+describe("settleTestCase", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const snapshot = (id: string) => ({ id, title: "t", name: "", viewport: { width: 1, height: 1 }, dom: { type: 0 as const, childNodes: [], id: 1 }, resources: {} });
+  const read = (dir: string, id: string) => {
+    const file = path.join(dir, "snapshots", snapshotFileName(id));
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : undefined;
+  };
+
+  /** Catches the verdict taken from `finishTest` alone: an `aroundEach` hook or its fixture finishing after
+   *  it, or `test.fails`, can still change the outcome. */
+  it("flags the last attempt's snapshots when Vitest's final verdict is a failure", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uiverify-settle-"));
+    dirs.push(dir);
+    beginAttempt(dir, "task-1");
+    writeSnapshot(dir, snapshot("a"), { testIds: ["task-1"] });
+    settleTestCase(dir, { id: "task-1", result: () => ({ state: "failed", errors: [{ message: "late failure" }] }) });
+    expect(read(dir, "a")?.testFailure).toEqual({ message: "late failure" });
+  });
+
+  it("deletes what a failed earlier attempt left once the test passed", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uiverify-settle-"));
+    dirs.push(dir);
+    beginAttempt(dir, "task-1");
+    writeSnapshot(dir, snapshot("before"), { testIds: ["task-1"] });
+    beginAttempt(dir, "task-1");
+    writeSnapshot(dir, snapshot("after"), { testIds: ["task-1"] });
+    settleTestCase(dir, { id: "task-1", result: () => ({ state: "passed" }) });
+    expect(read(dir, "before")).toBeUndefined();
+    expect(read(dir, "after")?.testFailure).toBeUndefined();
   });
 });

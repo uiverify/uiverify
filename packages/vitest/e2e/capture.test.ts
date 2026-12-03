@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { failedTestCaptures, finalizeArchiveIfNeeded } from "../../cli/src/bundle";
 
 /**
  * Builds the package, runs the fixture suite in `e2e/fixture` against the build in real headless Chromium,
@@ -22,6 +23,7 @@ interface ReadSnapshot {
   dom: string;
   resources: Record<string, { file?: string }>;
   pseudoClasses?: Record<string, number[]>;
+  testFailure?: unknown;
   /** The serialized node of each rrweb id, so a test can say which element an id names. */
   nodes: Map<number, SerializedNode>;
 }
@@ -113,6 +115,10 @@ beforeAll(async () => {
           .end(JSON.stringify({ src: `${origin}/late.png` }));
       }, req.url === "/slow-data" ? 300 : 1500);
     }
+    // Holds a capture open long enough for a concurrent sibling to finish and be reported meanwhile.
+    if (req.url === "/held-data") {
+      return void setTimeout(() => res.writeHead(200, { "access-control-allow-origin": "*" }).end("{}"), 3000);
+    }
     if (req.url === "/late.png") return void res.writeHead(200, { "content-type": "image/png" }).end(png("late-bytes"));
     // Never answered: a stream, a long poll or a hung server, as far as the page can tell.
     if (req.url === "/never" || req.url === "/never-short") return void neverAnswered.push(res);
@@ -190,6 +196,7 @@ async function runFixture(args: string[] = [], env: Record<string, string> = {},
       dom: JSON.stringify(snapshot.dom),
       resources: snapshot.resources,
       pseudoClasses: snapshot.pseudoClasses,
+      testFailure: snapshot.testFailure,
       nodes,
     });
   }
@@ -227,7 +234,7 @@ describe("a browser-mode run", () => {
     );
     expect(modules.get("visual/loaded.ts")).toEqual(["visual/resources.capture.ts"]);
     expect(modules.has("visual/errors.capture.ts")).toBe(false);
-    expect(run.output).toContain("[uiverify] The tests in 6 file(s) always render: they import no tracked source file");
+    expect(run.output).toContain("[uiverify] The tests in 7 file(s) always render: they import no tracked source file");
   });
 
   /** Catches the automatic snapshot running after a test file's cleanup `afterEach`, archiving an empty
@@ -309,6 +316,100 @@ describe("a browser-mode run", () => {
   it("fails a test that doesn't await takeSnapshot(), in the test or in an afterEach", () => {
     expect(run.failed.get("not awaited")).toContain("takeSnapshot() call was not awaited");
     expect(run.failed.get("not awaited in afterEach left running")).toContain("takeSnapshot() call was not awaited");
+  });
+
+  describe("a failed test", () => {
+    const failureOf = (id: string) => run.snapshots.get(`visual/${id}`)?.testFailure;
+
+    /** Catches a failed test's capture reaching UI Verify as an ordinary screenshot someone could accept. */
+    it("is captured and flagged with its error", () => {
+      expect(failureOf("failures.capture.ts > fails its assertion")).toEqual({
+        message: expect.stringContaining("expected 'broken' to be 'fixed'"),
+      });
+      expect(failureOf("hooks.capture.ts > cleaned up after")).toBeUndefined();
+    });
+
+    /** Catches the flag decided before the hooks ran: the body passed and an `afterEach` failed the test. */
+    it("is flagged when an afterEach fails it", () => {
+      expect(failureOf("hooks.capture.ts > failing afterEach > fails after the body")).toEqual({
+        message: expect.stringContaining("expected 'teardown' to be 'ok'"),
+      });
+    });
+
+    /** Catches the flag decided before `finishTest`'s own check fails a test that otherwise passed. */
+    it("is flagged when it didn't await takeSnapshot()", () => {
+      expect(failureOf("ids.capture.ts > not awaited::oops")).toEqual({
+        message: expect.stringContaining("takeSnapshot() call was not awaited"),
+      });
+    });
+
+    /** Catches state shared between concurrent tests: one test's failure flagging the other's capture, or
+     *  both captures written under one id. */
+    it("flags only its own capture when it runs concurrently with a passing one", () => {
+      expect(run.snapshots.has("visual/failures.capture.ts > concurrently > passes beside a failing test")).toBe(true);
+      expect(failureOf("failures.capture.ts > concurrently > passes beside a failing test")).toBeUndefined();
+      expect(failureOf("failures.capture.ts > concurrently > fails beside a passing test")).toEqual({
+        message: "concurrent failure",
+      });
+    });
+
+    /** Catches the running test lost when a concurrent sibling finishes first: its `takeSnapshot()` threw, or
+     *  its capture was listed under the sibling, which passed, and so went unflagged. */
+    it("flags a concurrent test's manual snapshot taken after its sibling finished", () => {
+      expect(failureOf("failures.capture.ts > after a sibling finished > snapshots once its sibling finished::late")).toEqual({
+        message: "late failure",
+      });
+    });
+
+    /** Catches a capture listed under a sibling that finished while it was taken: that sibling gets an attempt
+     *  no verdict settles, and an all-green run uploads "The test did not finish.". */
+    it("lists a concurrent capture under no sibling that finished while it was taken", () => {
+      finalizeArchiveIfNeeded(run.outDir);
+      const group = "visual/failures.capture.ts > a sibling finishing during a capture > ";
+      expect([...run.snapshots.keys()].filter((id) => id.startsWith(group) && id.endsWith("::spanning"))).toHaveLength(1);
+      expect(failedTestCaptures(run.outDir).filter((id) => id.startsWith(group))).toEqual([]);
+    });
+
+    /** Catches a new repetition (`repeats`) treating the earlier, passing one as a failed attempt. */
+    it("keeps what each passing repetition wrote", () => {
+      for (const n of [0, 1]) {
+        expect(run.snapshots.has(`visual/failures.capture.ts > passes every repetition::repetition ${n}`)).toBe(true);
+        expect(failureOf(`failures.capture.ts > passes every repetition::repetition ${n}`)).toBeUndefined();
+      }
+    });
+
+    /** Catches the verdict never reaching the attempts records (the reporter's `onTestCaseResult` not firing):
+     *  every passing test's capture would upload as "The test did not finish.". */
+    it("is the only kind of capture the manifest the CLI builds lists as failed", () => {
+      finalizeArchiveIfNeeded(run.outDir);
+      expect(failedTestCaptures(run.outDir)).toEqual([
+        "visual/failures.capture.ts > after a sibling finished > snapshots once its sibling finished::late",
+        "visual/failures.capture.ts > concurrently > fails beside a passing test",
+        "visual/failures.capture.ts > fails its assertion",
+        "visual/failures.capture.ts > passes though expected to fail",
+        "visual/hooks.capture.ts > failing afterEach > fails after the body",
+        "visual/ids.capture.ts > not awaited in afterEach > left running::late",
+        "visual/ids.capture.ts > not awaited::oops",
+        "visual/ids.capture.ts > same title",
+      ]);
+    });
+
+    /** Catches a passing retry keeping what the failed attempt wrote under another id: a flaky-but-green test
+     *  would turn red. */
+    it("leaves nothing behind once a retry passes", () => {
+      expect(run.snapshots.has("visual/failures.capture.ts > passes on retry with another snapshot::before")).toBe(false);
+      expect(run.snapshots.has("visual/failures.capture.ts > passes on retry with another snapshot::after")).toBe(true);
+      expect(failureOf("failures.capture.ts > passes on retry with another snapshot::after")).toBeUndefined();
+    });
+
+    /** Catches the raw state read for a `test.fails` test, whose outcome Vitest flips after every hook. */
+    it("is a test.fails test that passed, not one that failed as expected", () => {
+      expect(run.snapshots.has("visual/failures.capture.ts > fails as expected")).toBe(true);
+      expect(failureOf("failures.capture.ts > fails as expected")).toBeUndefined();
+      expect(failureOf("failures.capture.ts > passes though expected to fail")).toEqual({
+        message: expect.stringContaining("Expected to fail, but passed."),
+      });
+    });
   });
 
   /** Catches a passing test whose automatic capture failed going green with no snapshot, and a failed
