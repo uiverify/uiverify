@@ -10,10 +10,9 @@ import {
   loginKey,
   withEntry,
 } from "./credentials";
-import { isFetchFailure } from "./failure-report";
 import { type LoginEnding, LoginGoneError } from "./login-errors";
 import { holdSecret } from "./redact";
-import { HttpStatusError, withRetry } from "./retry";
+import { HttpStatusError, isFetchFailure, withRetry } from "./retry";
 
 /**
  * `uiverify login` / `logout` / `whoami`, and renewing a stored login.

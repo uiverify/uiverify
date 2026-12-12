@@ -8,7 +8,7 @@ import { type RemoteRepos, isCi } from "./git";
 import { type LoginEnding, LoginGoneError } from "./login-errors";
 import { redact } from "./redact";
 import { RefusalError } from "./refusal";
-import { HttpStatusError } from "./retry";
+import { HttpStatusError, StorageUnreachableError, fetchFailureCode, isFetchFailure } from "./retry";
 
 /**
  * When `upload` or `check` fails before its build reaches UI Verify, a short report goes to
@@ -178,10 +178,8 @@ export function classifyFailure(stage: Stage, err: unknown, sanitize: (text: str
     const detail = err.serverError && OUR_STATUSES.has(err.status) && !opts.signedIn ? `: ${sanitize(err.serverError)}` : "";
     return { stage: auth ? "auth" : stage, errorClass: httpClass(err.status), message: `${err.label} -> ${err.status}${detail}` };
   }
-  if (isFetchFailure(err)) {
-    const code = causeCode(err);
-    return { stage, errorClass: "network", message: code ? `fetch failed (${code})` : "fetch failed" };
-  }
+  const network = err instanceof StorageUnreachableError ? err.code : isFetchFailure(err) ? fetchFailureCode(err) : undefined;
+  if (network !== undefined) return { stage, errorClass: "network", message: network ? `fetch failed (${network})` : "fetch failed" };
   if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
     return { stage, errorClass: "timeout", message: err.name };
   }
@@ -206,17 +204,6 @@ function httpClass(status: number): ErrorClass {
   if (status === 403) return "http_403";
   if (status === 409) return "http_409";
   return status >= 500 ? "http_5xx" : "http_4xx";
-}
-
-/** undici's own "fetch failed", which always carries the underlying socket/DNS/TLS error as `cause`; any other
- *  `TypeError` is a bug, not the network. */
-export function isFetchFailure(err: unknown): err is TypeError {
-  return err instanceof TypeError && err.message === "fetch failed" && err.cause !== undefined;
-}
-
-function causeCode(err: TypeError): string | null {
-  const cause = z.object({ code: z.string().regex(/^[A-Z0-9_]{1,64}$/) }).safeParse(err.cause);
-  return cause.success ? cause.data.code : null;
 }
 
 const SDK_FRAMEWORKS: Record<string, Framework> = {

@@ -23,7 +23,15 @@ server-side. Distributed as `npx <pkg> upload …` once published to npm.
    before step 2. On a
    GitHub Actions `pull_request`/`pull_request_target` run it also sends the PR head (`prHeadSha`, from the
    event payload) when the checkout is that head or the event's own merge commit, so the server posts the
-   PR's check on the head even when a shallow merge checkout hides the merge's parents.
+   PR's check on the head even when a shallow merge checkout hides the merge's parents. So the service can tell
+   whose build it is, it also sends, from CI only and not on a preview, the name and email of the commit's author
+   (`author`: the proven PR head, else the build's commit; nothing when that commit is a merge, since a CI's merge
+   of a pull request can't be told from a person's, nothing on a GitHub pull request run whose head isn't proven,
+   and nothing when the commit isn't in the checkout, as on a shallow pull request checkout). On GitHub Actions
+   against github.com it also sends the account that started the run (`ciActor`, from
+   `GITHUB_ACTOR_ID`/`GITHUB_ACTOR`; not on a `schedule` or `repository_dispatch` run, whose actor set up the
+   automation, nor on a `workflow_run` started by one of those, by another `workflow_run`, or whose payload doesn't
+   say) and the pull request's author (`prAuthor`, from the event payload).
 2. Tar the static dir → `bundle.tgz` (no story list is read or sent — the UI Verify service enumerates
    the stories, and their render params, from the uploaded bundle's `index.json`). If the build
    emitted `preview-stats.json` (see [skip-unchanged](#skip-unchanged) below), it rides

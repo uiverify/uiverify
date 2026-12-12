@@ -22,6 +22,6 @@
     "@types/react-dom": "^19.0.0",
     "@uiverify/bun": "^1.1.0",
     "typescript": "^5.7.2",
-    "uiverify": "^1.12.0"
+    "uiverify": "^1.13.0"
   }
 }

@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { type Credential, keyCredential } from "./auth";
-import { httpIngestClient } from "./client";
+import { httpIngestClient, runFailureText } from "./client";
 import { NOT_SIGNED_IN } from "./login";
-import { HttpStatusError } from "./retry";
+import { HttpStatusError, StorageUnreachableError, endpointOf } from "./retry";
 
 const ok = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 });
 const fail = (status: number): Response => new Response("boom", { status });
@@ -404,9 +404,70 @@ describe("httpIngestClient credentials", () => {
       project: "acme/web",
       captureShape: "storybook",
       upstreamRepoFullName: "acme/web",
+      detectedDefaultBranch: "master",
     });
     expect(reg.outcome === "upload" && reg.project).toEqual(project);
     const sent: unknown = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
-    expect(sent).toMatchObject({ project: "acme/web", captureShape: "storybook", upstreamRepoFullName: "acme/web" });
+    expect(sent).toMatchObject({ project: "acme/web", captureShape: "storybook", upstreamRepoFullName: "acme/web", detectedDefaultBranch: "master" });
+  });
+});
+
+/** A bundle PUT the network refuses (a runner's outbound allowlist) must name the storage host, never print the
+ *  signed URL, and on CI say which hosts to allow; register's own network failure must not get that hint. */
+describe("an upload the network refuses", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const signedUrl =
+    "https://bucket-1.s3.us-west-2.amazonaws.com/bundles/t/p/2.tgz?X-Amz-Credential=AKIA%2F&X-Amz-Signature=deadbeef";
+  const refused = (): TypeError =>
+    new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+
+  async function failedUpload(): Promise<unknown> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uiv-put-"));
+    const tgz = path.join(dir, "b.tgz");
+    fs.writeFileSync(tgz, "x");
+    vi.useFakeTimers();
+    const fetchMock = stubFetch([refused(), refused(), refused(), refused()]);
+    const p = httpIngestClient("https://uiverify.ai", keyCredential("k")).upload(signedUrl, tgz).catch((e: unknown) => e);
+    await vi.runAllTimersAsync();
+    const err = await p;
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    return err;
+  }
+
+  it("fails naming the storage host and the socket code, without the signed query string", async () => {
+    const err = await failedUpload();
+    expect(err).toBeInstanceOf(StorageUnreachableError);
+    expect(err).toMatchObject({ endpoint: "bucket-1.s3.us-west-2.amazonaws.com:443", code: "ECONNREFUSED" });
+    const text = runFailureText(err, { ci: true, apiUrl: "https://uiverify.ai" });
+    expect(text).toContain("couldn't reach UI Verify's storage at bucket-1.s3.us-west-2.amazonaws.com:443 (ECONNREFUSED)");
+    expect(text).not.toMatch(/X-Amz|deadbeef|bundles\//);
+  });
+
+  it("on CI, says which hosts the runner must allow and links the docs", async () => {
+    const text = runFailureText(await failedUpload(), { ci: true, apiUrl: "https://uiverify.ai" });
+    expect(text).toContain("allow bucket-1.s3.us-west-2.amazonaws.com:443 as well as uiverify.ai:443");
+    expect(text).toContain("https://uiverify.ai/docs/troubleshooting#why-does-the-upload-fail-on-a-ci-runner-with-an-outbound-allowlist");
+  });
+
+  it("off CI, prints only the failure", async () => {
+    expect(runFailureText(await failedUpload(), { ci: false, apiUrl: "https://uiverify.ai" })).toBe(
+      "couldn't reach UI Verify's storage at bucket-1.s3.us-west-2.amazonaws.com:443 (ECONNREFUSED)",
+    );
+  });
+
+  it("spells out the scheme's default port, and still names storage when the API URL can't be parsed", () => {
+    expect(endpointOf(new URL("http://minio.local/b?sig=1"))).toBe("minio.local:80");
+    expect(endpointOf(new URL("http://localhost:9000/b"))).toBe("localhost:9000");
+    const text = runFailureText(new StorageUnreachableError("s3.example.com:443", null), { ci: true, apiUrl: "not a url" });
+    expect(text).toContain("allow s3.example.com:443: https://uiverify.ai/docs/troubleshooting#");
+  });
+
+  it("leaves a network failure talking to the API as it was, with no storage hint", () => {
+    expect(runFailureText(refused(), { ci: true, apiUrl: "https://uiverify.ai" })).toBe("fetch failed");
   });
 });

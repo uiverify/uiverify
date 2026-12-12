@@ -252,6 +252,20 @@ interface FakeOptions {
   token?: "ok" | "unavailable";
   register?: "ok" | "unauthorized";
   markUploaded?: "ok" | "bad_request";
+  /** Where register points the bundle upload, in place of this server. */
+  uploadUrl?: string;
+}
+
+/** A local port nothing listens on, so a connection to it is refused. */
+function closedPort(): Promise<number> {
+  const server = http.createServer();
+  return new Promise((resolve) =>
+    server.listen(0, "127.0.0.1", () => {
+      const a = server.address();
+      const port = a !== null && typeof a === "object" ? a.port : 0;
+      server.close(() => resolve(port));
+    }),
+  );
 }
 
 /** UI Verify and AuthKit in one local server, for a signed-in run. */
@@ -271,7 +285,7 @@ function fakeUiVerify(opts: FakeOptions = {}): Promise<{ url: string; seen: Seen
       }
       if (url === "/api/ingest/build") {
         if (opts.register === "unauthorized") return json(401, { error: "invalid token" });
-        return json(200, { buildId: "b1", uploadUrl: `${base}/upload/b1`, project: { id: "proj_1", team: "acme", slug: "web", created: false } });
+        return json(200, { buildId: "b1", uploadUrl: opts.uploadUrl ?? `${base}/upload/b1`, project: { id: "proj_1", team: "acme", slug: "web", created: false } });
       }
       if (url === "/upload/b1") return res.writeHead(200).end();
       if (url === "/api/ingest/build/b1/uploaded") {
@@ -488,6 +502,21 @@ describe("failure report from a signed-in run, end to end", () => {
     await waitFor(() => server.received.length > 0, 10_000);
     expect(server.received[0]?.authorization).toBe("Bearer access-token-e2e-1");
     expect(JSON.parse(server.received[0]?.body ?? "{}")).toMatchObject({ repoFullName: "acme/web" });
+  }, 60_000);
+
+  /** Catches the bin printing a refused upload without the storage endpoint, or without the allowlist hint on CI. */
+  it("on CI, names the storage endpoint a refused upload couldn't reach and the hosts to allow", async () => {
+    const port = await closedPort();
+    const server = await fakeUiVerify({ uploadUrl: `http://127.0.0.1:${port}/bundles/b1.tgz?X-Amz-Signature=deadbeef` });
+    cleanups.push(server.close);
+    const res = await run(server, ["upload", "--screenshots", "shots", "--working-directory", repo()], await signedIn(server.url, 3_600_000), { CI: "true" });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain(`couldn't reach UI Verify's storage at 127.0.0.1:${port} (ECONNREFUSED)`);
+    expect(res.stderr).toContain(`allow 127.0.0.1:${port} as well as ${new URL(server.url).host}`);
+    expect(res.stderr).toContain("/docs/troubleshooting#why-does-the-upload-fail-on-a-ci-runner-with-an-outbound-allowlist");
+    expect(res.stderr).not.toMatch(/X-Amz|deadbeef/);
+    const { body } = await onlyReport(server);
+    expect(body).toMatchObject({ stage: "upload", errorClass: "network", message: "fetch failed (ECONNREFUSED)" });
   }, 60_000);
 
   it("sends no frameworkSource for a package naming two capture frameworks", async () => {

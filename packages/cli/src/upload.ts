@@ -219,6 +219,7 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
     repoFullName: meta.repoFullName || undefined,
     repoHost: meta.repoFullName ? meta.repoHost : undefined,
     upstreamRepoFullName: meta.upstreamRepoFullName,
+    detectedDefaultBranch: meta.detectedDefaultBranch,
     project: opts.project,
     confirmNew: opts.confirmNew,
     captureShape: opts.captureShape,
@@ -227,6 +228,10 @@ export async function runUpload(opts: UploadOptions, deps: UploadDeps): Promise<
     bundleContentHash,
     ci: outputMayBePublic(env),
     push,
+    // A preview renders the agent's uncommitted edits, not the commit's author's work.
+    author: opts.preview ? undefined : meta.author,
+    ciActor: meta.ciActor,
+    prAuthor: meta.prAuthor,
   });
 
   // The server skipped the rebuild of an already-passed commit: this exact commit already has a green

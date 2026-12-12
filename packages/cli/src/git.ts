@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { PushFacts } from "./client";
+import type { CommitAuthor, GitHubAccount, PushFacts } from "./client";
 import { localPushForced, pushFactsFromCi } from "./push";
 import { RefusalError } from "./refusal";
 
@@ -33,6 +33,14 @@ export interface GitMeta {
    *  forked from there). Only the remote, never CI env: the server tries it for a login upload when
    *  `repoFullName` matches no project. */
   upstreamRepoFullName?: string;
+  /** {@link commitAuthorFromGit} */
+  author?: CommitAuthor;
+  /** {@link ciActorFromEnv} */
+  ciActor?: GitHubAccount;
+  /** {@link prAuthorFromCi} */
+  prAuthor?: GitHubAccount;
+  /** {@link detectDefaultBranch} */
+  detectedDefaultBranch?: string;
 }
 
 /** The environment of every git command run in the customer's checkout. On a partial clone git would
@@ -50,6 +58,16 @@ function git(args: string[], cwd: string): string {
 export function repoRoot(cwd: string): string | null {
   try {
     return execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: checkoutGitEnv() }).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** Like {@link gitOrNull}, but git's own error never reaches the user's output: for a read that is expected to
+ *  fail on some checkouts, such as an object a shallow clone doesn't have. */
+function gitQuietOrNull(args: string[], cwd: string): string | null {
+  try {
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: checkoutGitEnv() });
   } catch {
     return null;
   }
@@ -352,10 +370,7 @@ function repoHostOf(
 ): string | null {
   if (!repoFullName) return null;
   const fromOrigin = () => (originUrl ? parseHostFromRemote(originUrl, resolveSshAlias) : null);
-  if (env.UIVERIFY_REPO) {
-    const origin = originUrl ? parseRepoFromRemote(originUrl) : null;
-    return origin?.toLowerCase() === repoFullName.toLowerCase() ? fromOrigin() : null;
-  }
+  if (env.UIVERIFY_REPO) return sameRepo(parseRepoFromRemote(originUrl ?? ""), repoFullName) ? fromOrigin() : null;
   if (env.GITHUB_REPOSITORY) {
     try {
       return env.GITHUB_SERVER_URL ? bareHost(new URL(env.GITHUB_SERVER_URL).hostname) : "github.com";
@@ -367,38 +382,93 @@ function repoHostOf(
   return fromOrigin();
 }
 
+/** Whether two `owner/repo` names mean one repository, compared as the server compares them. */
+function sameRepo(name: string | null, repoFullName: string): boolean {
+  return name?.toLowerCase() === repoFullName.toLowerCase();
+}
+
 export type RemoteRepos = Pick<GitMeta, "repoFullName" | "upstreamRepoFullName">;
 
 /** The repository, its host and its `upstream`, as register names them. `readGit` runs one git command, null on
  *  any failure; `origin` isn't asked when GitHub Actions or Bitbucket CI env already names the repository (an
- *  explicit `UIVERIFY_REPO` still reads it, for the host). */
+ *  explicit `UIVERIFY_REPO` still reads it, for the host). `originIsRepo`: `origin` was read and is that
+ *  repository. */
 export function remoteRepos(
   env: NodeJS.ProcessEnv,
   readGit: (args: string[]) => string | null,
   resolveSshAlias: (host: string) => string = (h) => h,
-): RemoteRepos & Pick<GitMeta, "repoHost"> {
+): RemoteRepos & Pick<GitMeta, "repoHost"> & { originIsRepo: boolean } {
   const ciNamesRepo = Boolean(env.GITHUB_REPOSITORY || env.BITBUCKET_REPO_FULL_NAME);
   const originUrl = ciNamesRepo && !env.UIVERIFY_REPO ? null : readGit(["remote", "get-url", "origin"]);
   const repoFullName = repoFullNameFromEnv(env, originUrl);
   return {
     repoFullName,
     repoHost: repoHostOf(env, repoFullName, originUrl, resolveSshAlias),
+    originIsRepo: sameRepo(parseRepoFromRemote(originUrl ?? ""), repoFullName),
     // `config --get` exits 1 silently when there is no such remote, where `remote get-url` prints an error.
     upstreamRepoFullName: parseRepoFromRemote(readGit(["config", "--get", "remote.upstream.url"]) ?? "") ?? undefined,
   };
 }
 
+/** A git read that must not hold up the run: quiet, cut off after 1 s, null on any failure. */
+function gitBoundedOrNull(args: string[], cwd: string): string | null {
+  try {
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000, env: checkoutGitEnv() }).trim();
+  } catch {
+    return null;
+  }
+}
+
 /** {@link remoteRepos} for a failure report, on the way to an exit: git's output never reaches the user, each
  *  call is cut off after 1 s, and nothing throws. The report names no host (the server only looks a project up). */
 export function reportRemoteRepos(cwd: string, env: NodeJS.ProcessEnv): RemoteRepos {
-  const { repoFullName, upstreamRepoFullName } = remoteRepos(env, (args) => {
-    try {
-      return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000, env: checkoutGitEnv() }).trim();
-    } catch {
-      return null;
-    }
-  });
+  const { repoFullName, upstreamRepoFullName } = remoteRepos(env, (args) => gitBoundedOrNull(args, cwd));
   return { repoFullName, upstreamRepoFullName };
+}
+
+function usableBranch(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.trim();
+  return name && name !== "HEAD" && name.length <= 255 && !/[\s\p{Cc}]/u.test(name) ? name : null;
+}
+
+/** Each CI host's name for a repository and that repository's default branch, read only on that host. */
+function ciDefaultBranches(env: NodeJS.ProcessEnv, readEvent: () => unknown): [repo: string | null, branch: unknown][] {
+  const found: [string | null, unknown][] = [];
+  if (env.GITHUB_ACTIONS === "true") {
+    const event = readEvent();
+    const repository = isRecord(event) ? event.repository : null;
+    if (isRecord(repository) && typeof repository.full_name === "string") found.push([repository.full_name, repository.default_branch]);
+  }
+  if (env.GITLAB_CI) found.push([parseRepoFromRemote(env.CI_PROJECT_URL ?? ""), env.CI_DEFAULT_BRANCH]);
+  if (env.BUILDKITE) found.push([parseRepoFromRemote(env.BUILDKITE_REPO ?? ""), env.BUILDKITE_PIPELINE_DEFAULT_BRANCH]);
+  return found;
+}
+
+/**
+ * The default branch of the repository register names (`repoFullName`): the CI host's, else what the clone recorded
+ * in `origin/HEAD` when `origin` is that repository. Null when neither says, or on any error; never guessed.
+ */
+export function detectDefaultBranch(
+  env: NodeJS.ProcessEnv,
+  readEvent: () => unknown,
+  readGit: (args: string[]) => string | null,
+  { repoFullName, originIsRepo }: { repoFullName: string; originIsRepo: boolean },
+): string | null {
+  if (!repoFullName) return null;
+  try {
+    for (const [repo, branch] of ciDefaultBranches(env, readEvent)) {
+      const name = sameRepo(repo, repoFullName) ? usableBranch(branch) : null;
+      if (name) return name;
+    }
+    if (!originIsRepo) return null;
+    // The full ref, not `--short`: a branch name may hold slashes.
+    const prefix = "refs/remotes/origin/";
+    const ref = readGit(["symbolic-ref", "--quiet", `${prefix}HEAD`]);
+    return ref?.startsWith(prefix) ? usableBranch(ref.slice(prefix.length)) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function isShallowRepo(cwd: string): boolean {
@@ -413,6 +483,18 @@ export function parseCommitParents(commitObject: string): string[] {
     .split("\n")
     .map((line) => /^parent ([0-9a-f]{40,64})$/.exec(line)?.[1])
     .filter((sha): sha is string => sha !== undefined);
+}
+
+/** The `author` line of a commit object (`git cat-file commit` output). Null when it names no email. */
+export function parseCommitAuthor(commitObject: string): CommitAuthor | null {
+  const header = commitObject.split("\n\n", 1)[0] ?? "";
+  for (const line of header.split("\n")) {
+    const match = /^author (.*)<([^<>]*)> -?\d+ [+-]\d{4}$/.exec(line);
+    if (!match) continue;
+    const email = (match[2] ?? "").trim();
+    return email ? { name: (match[1] ?? "").trim(), email } : null;
+  }
+  return null;
 }
 
 /** One base commit's changed-file delta against the head, as sent on the uploaded call. A
@@ -716,6 +798,77 @@ function githubPrHead(
   return null;
 }
 
+/**
+ * Who wrote the commit under test, on CI only: off CI the uploader is the person at the keyboard, and the checkout
+ * may hold their uncommitted edits on top of someone else's commit. Then the PR head the checkout was proven to be
+ * built from (`prHeadSha`), else the build's own commit, unless:
+ * - the run is a GitHub Actions `pull_request` or `pull_request_target` run, whose unproven checkout is GitHub's
+ *   test merge or the base tip;
+ * - the commit is a merge: a CI's merge of a pull request with its target (GitHub's `refs/pull/N/merge` on any
+ *   event that checks it out, Azure Pipelines, GitLab merged results, Jenkins) can't be told from a person's.
+ * Null too when the commit isn't in the checkout (a shallow clone of GitHub's test merge lacks the PR head it
+ * merged) or names no email. `readCommit` returns the commit object, or null.
+ */
+export function commitAuthorFromGit(
+  env: NodeJS.ProcessEnv,
+  build: Pick<GitMeta, "commitSha" | "prHeadSha">,
+  readCommit: (sha: string) => string | null,
+): CommitAuthor | null {
+  if (!isCi(env)) return null;
+  if (build.prHeadSha !== null) {
+    const head = readCommit(build.prHeadSha);
+    return head === null ? null : parseCommitAuthor(head);
+  }
+  const githubPrRun = env.GITHUB_ACTIONS === "true" && (env.GITHUB_EVENT_NAME === "pull_request" || env.GITHUB_EVENT_NAME === "pull_request_target");
+  if (githubPrRun) return null;
+  const object = readCommit(build.commitSha);
+  return object === null || parseCommitParents(object).length >= 2 ? null : parseCommitAuthor(object);
+}
+
+const GITHUB_USER_ID = /^[1-9]\d*$/;
+
+/** github.com, whose user ids are the ones people link. A GitHub Enterprise Server (`GITHUB_SERVER_URL`) numbers
+ *  its users separately, so its ids would name the wrong people. */
+function onGithubCom(env: NodeJS.ProcessEnv): boolean {
+  return env.GITHUB_ACTIONS === "true" && (env.GITHUB_SERVER_URL === undefined || env.GITHUB_SERVER_URL === "https://github.com");
+}
+
+/** Events whose actor is whoever set up the automation, not the person behind the build: a scheduled run's is
+ *  whoever last edited the workflow, a `repository_dispatch`'s the owner of the token that sent it. */
+const AUTOMATED_EVENTS = new Set(["schedule", "repository_dispatch"]);
+
+/**
+ * The github.com account that started this GitHub Actions run (`GITHUB_ACTOR_ID`, `GITHUB_ACTOR`). Null on an
+ * automated event ({@link AUTOMATED_EVENTS}). A `workflow_run` inherits the actor of the run that triggered it, so
+ * it sends none when its payload names no trigger, an automated one, or another `workflow_run` (whose own trigger
+ * it doesn't name). `readEvent` is only called on a `workflow_run`.
+ */
+export function ciActorFromEnv(env: NodeJS.ProcessEnv, readEvent: () => unknown): GitHubAccount | null {
+  const eventName = env.GITHUB_EVENT_NAME ?? "";
+  if (!onGithubCom(env) || AUTOMATED_EVENTS.has(eventName)) return null;
+  if (eventName === "workflow_run") {
+    const event = readEvent();
+    const run = isRecord(event) ? event.workflow_run : null;
+    if (!isRecord(run) || typeof run.event !== "string" || AUTOMATED_EVENTS.has(run.event) || run.event === "workflow_run") return null;
+  }
+  const id = env.GITHUB_ACTOR_ID;
+  const login = env.GITHUB_ACTOR;
+  if (!id || !GITHUB_USER_ID.test(id) || !login) return null;
+  return { id, login };
+}
+
+/** The github.com author of the pull request a GitHub Actions run is for (`pull_request.user` of the event
+ *  payload), when the payload is for the PR this build reports. `readEvent` is only called once the env qualifies. */
+export function prAuthorFromCi(env: NodeJS.ProcessEnv, prNumber: number | null, readEvent: () => unknown): GitHubAccount | null {
+  if (!onGithubCom(env) || prNumber === null) return null;
+  const event = readEvent();
+  const pr = isRecord(event) ? event.pull_request : null;
+  if (!isRecord(pr) || pr.number !== prNumber || !isRecord(pr.user)) return null;
+  const { id, login } = pr.user;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || typeof login !== "string" || !login) return null;
+  return { id: String(id), login };
+}
+
 /** A fork pull request's `pull_request` run, as the `workflow_run` upload that carries its capture sees it. */
 export interface ForkRunFacts {
   pr: number;
@@ -765,14 +918,27 @@ export function collectGitMeta(cwd: string, env: NodeJS.ProcessEnv = process.env
   const readEvent = (): unknown => readJsonFile(env.GITHUB_EVENT_PATH);
   const push = pushFactsFromCi(env, { branch, commitSha, head }, readEvent, (before) => localPushForced(cwd, before, commitSha));
   const forkRun = forkRunFromCi(env, prNumber, readEvent);
+  const prHeadSha = prHeadShaFromCi(env, head, headParents, prNumber, readEvent);
+  const author = commitAuthorFromGit(env, { commitSha, prHeadSha }, (sha) => gitQuietOrNull(["cat-file", "commit", sha], cwd));
+  const ciActor = ciActorFromEnv(env, readEvent);
+  const prAuthor = prAuthorFromCi(env, prNumber, readEvent);
+  const { originIsRepo, ...repos } = remoteRepos(env, (args) => gitOrNull(args, cwd), resolveSshHostAlias);
+  const detectedDefaultBranch = detectDefaultBranch(env, readEvent, (args) => gitBoundedOrNull(args, cwd), {
+    repoFullName: repos.repoFullName,
+    originIsRepo,
+  });
   return {
     commitSha,
     branch,
     prNumber,
     parentShas: parseParents(git(["log", "-1", "--format=%P"], cwd)),
-    prHeadSha: prHeadShaFromCi(env, head, headParents, prNumber, readEvent),
+    prHeadSha,
     ...(push ? { push } : {}),
     ...(forkRun ? { forkRun } : {}),
-    ...remoteRepos(env, (args) => gitOrNull(args, cwd), resolveSshHostAlias),
+    ...(author ? { author } : {}),
+    ...(ciActor ? { ciActor } : {}),
+    ...(prAuthor ? { prAuthor } : {}),
+    ...(detectedDefaultBranch ? { detectedDefaultBranch } : {}),
+    ...repos,
   };
 }

@@ -284,6 +284,45 @@ describe("runUpload", () => {
     expect(JSON.parse(JSON.stringify(without.register))).not.toHaveProperty("prHeadSha");
   });
 
+  /** Would catch: the commit author, CI actor or PR author collected but never put on the register body. */
+  it("sends the commit author, CI actor and PR author at register, and leaves them out when git and CI named none", async () => {
+    const people = {
+      author: { name: "Pat", email: "pat@example.com" },
+      ciActor: { id: "11", login: "ci-bot" },
+      prAuthor: { id: "22", login: "pat" },
+    };
+    const withPeople: CallLog = { statusPolls: 0 };
+    await runUpload({ staticDir: "/sb" }, { ...deps(withPeople, ["passed"]), gitMeta: () => ({ ...meta, ...people }) });
+    expect(withPeople.register).toMatchObject(people);
+    const without: CallLog = { statusPolls: 0 };
+    await runUpload({ staticDir: "/sb" }, deps(without, ["passed"]));
+    const sent: unknown = JSON.parse(JSON.stringify(without.register));
+    for (const field of ["author", "ciActor", "prAuthor"]) expect(sent).not.toHaveProperty(field);
+  });
+
+  /** Would catch: a preview naming the commit's author for the agent's uncommitted edits on top of it. */
+  it("leaves the commit author out of a preview, keeping the GitHub accounts", async () => {
+    const people = { author: { name: "Pat", email: "pat@example.com" }, ciActor: { id: "11", login: "ci-bot" } };
+    const log: CallLog = { statusPolls: 0 };
+    await runUpload({ staticDir: "/sb", preview: true, previewTargets: ["a--b"] }, { ...deps(log, ["passed"]), gitMeta: () => ({ ...meta, ...people }) });
+    expect(log.register?.author).toBeUndefined();
+    expect(log.register?.ciActor).toEqual(people.ciActor);
+  });
+
+  /** Would catch: the detected default branch not reaching register for some upload kind, or an empty key sent
+   *  when nothing was detected. */
+  it("sends the detected default branch at register, for every kind of upload", async () => {
+    for (const opts of [{}, { screenshots: true }, { preview: true, previewTargets: ["a--*"] }]) {
+      const log: CallLog = { statusPolls: 0 };
+      await runUpload({ staticDir: "/sb", ...opts }, deps(log, ["passed"], undefined, { meta: { detectedDefaultBranch: "master" } }));
+      expect(log.register?.detectedDefaultBranch).toBe("master");
+    }
+    const without: CallLog = { statusPolls: 0 };
+    await runUpload({ staticDir: "/sb" }, deps(without, ["passed"]));
+    const sent: unknown = JSON.parse(JSON.stringify(without.register));
+    expect(sent).not.toHaveProperty("detectedDefaultBranch");
+  });
+
   it("sends the bundle content hash at register", async () => {
     const log: CallLog = { statusPolls: 0 };
     await runUpload({ staticDir: "/sb" }, deps(log, ["passed"]));

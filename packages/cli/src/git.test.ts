@@ -8,16 +8,20 @@ import {
   branchFor,
   jenkinsJobName,
   branchRefusalMessage,
+  ciActorFromEnv,
   ciWatchCommand,
   collectGitMeta,
   deltaFor,
+  detectDefaultBranch,
   forkRunFromCi,
   outputMayBePublic,
   workingTreeChanges,
+  parseCommitAuthor,
   parseCommitParents,
   parseHostFromRemote,
   parseParents,
   parseRepoFromRemote,
+  prAuthorFromCi,
   prHeadShaFromCi,
   prNumberFromEnv,
   remoteRepos,
@@ -994,6 +998,17 @@ describe("collectGitMeta remotes (real git)", () => {
     expect(remoteRepos({}, () => null)).toMatchObject({ repoFullName: "", repoHost: null });
   });
 
+  /** Would catch: `origin/HEAD` of another repository being reported for the one register names. */
+  it("says whether origin is the repository register names", () => {
+    const read = (args: string[]): string | null => (args[0] === "remote" ? "git@github.com:me/web.git" : null);
+    const originIsRepo = (env: NodeJS.ProcessEnv) => remoteRepos(env, read).originIsRepo;
+    expect(originIsRepo({})).toBe(true);
+    expect(originIsRepo({ UIVERIFY_REPO: "ME/web" })).toBe(true);
+    expect(originIsRepo({ UIVERIFY_REPO: "other/repo" })).toBe(false);
+    expect(originIsRepo({ GITHUB_REPOSITORY: "me/web" })).toBe(false);
+    expect(remoteRepos({}, () => null).originIsRepo).toBe(false);
+  });
+
   /** Would catch: a failure report naming a different repository than register would have (the server would
    *  then look for the wrong project). */
   it("names the repository the way register does, CI env first, without asking git for origin then", () => {
@@ -1036,5 +1051,373 @@ process.stdout.write(JSON.stringify(reportRemoteRepos(process.argv[1], {})));`;
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+});
+
+describe("detectDefaultBranch", () => {
+  const origin = { repoFullName: "acme/web", originIsRepo: true };
+  const event = (repository: unknown) => () => ({ repository });
+  const noEvent = () => null;
+  const originHead = (ref: string | null) => () => ref;
+  const trunkHead = originHead("refs/remotes/origin/from-git");
+
+  /** Would catch: a CI host's own answer lost to git's, or git run when CI already answered. */
+  it.each<[string, NodeJS.ProcessEnv, () => unknown, string]>([
+    ["GitHub Actions", { GITHUB_ACTIONS: "true" }, event({ full_name: "Acme/Web", default_branch: "master" }), "master"],
+    ["GitLab", { GITLAB_CI: "true", CI_DEFAULT_BRANCH: "develop", CI_PROJECT_URL: "https://gitlab.com/group/acme/web" }, noEvent, "develop"],
+    ["Buildkite", { BUILDKITE: "true", BUILDKITE_PIPELINE_DEFAULT_BRANCH: "trunk", BUILDKITE_REPO: "git@github.com:acme/web.git" }, noEvent, "trunk"],
+  ])("takes %s's default branch without asking git", (_host, env, readEvent, branch) => {
+    const asked: string[][] = [];
+    const found = detectDefaultBranch(env, readEvent, (args) => (asked.push(args), "refs/remotes/origin/from-git"), origin);
+    expect(found).toBe(branch);
+    expect(asked).toEqual([]);
+  });
+
+  /** Would catch: a job uploading from a clone of another repository reporting that other repository's branch, or a
+   *  CI variable exported off its host being believed. */
+  it.each<[string, NodeJS.ProcessEnv, () => unknown]>([
+    ["a GitHub event for another repository", { GITHUB_ACTIONS: "true" }, event({ full_name: "other/lib", default_branch: "master" })],
+    ["a GitHub event with no repository", { GITHUB_ACTIONS: "true" }, noEvent],
+    ["an event file off GitHub Actions", {}, event({ full_name: "acme/web", default_branch: "master" })],
+    ["a GitLab project for another repository", { GITLAB_CI: "true", CI_DEFAULT_BRANCH: "develop", CI_PROJECT_URL: "https://gitlab.com/other/lib" }, noEvent],
+    ["GitLab variables off GitLab", { CI_DEFAULT_BRANCH: "develop", CI_PROJECT_URL: "https://gitlab.com/acme/web" }, noEvent],
+    ["a Buildkite pipeline for another repository", { BUILDKITE: "true", BUILDKITE_PIPELINE_DEFAULT_BRANCH: "trunk", BUILDKITE_REPO: "git@github.com:other/lib.git" }, noEvent],
+    ["Buildkite variables off Buildkite", { BUILDKITE_PIPELINE_DEFAULT_BRANCH: "trunk", BUILDKITE_REPO: "git@github.com:acme/web.git" }, noEvent],
+  ])("skips %s", (_case, env, readEvent) => {
+    expect(detectDefaultBranch(env, readEvent, trunkHead, origin)).toBe("from-git");
+  });
+
+  /** Would catch: junk, or the literal `HEAD`, being sent as a branch name. */
+  it.each(["", "   ", "HEAD", "two words", "bell\u0007", "x".repeat(256)])("treats %j as no answer", (value) => {
+    const env = { GITLAB_CI: "true", CI_DEFAULT_BRANCH: value, CI_PROJECT_URL: "https://gitlab.com/acme/web" };
+    expect(detectDefaultBranch(env, noEvent, originHead(null), origin)).toBeNull();
+    expect(detectDefaultBranch({}, noEvent, originHead(`refs/remotes/origin/${value}`), origin)).toBeNull();
+  });
+
+  /** Would catch: a slashed branch name cut short, another remote's ref read as origin's, git asked about an origin
+   *  that isn't the reported repository, or a branch reported with no repository named. */
+  it("reads origin/HEAD only for the reported repository", () => {
+    expect(detectDefaultBranch({}, noEvent, originHead("refs/remotes/origin/release/v2"), origin)).toBe("release/v2");
+    expect(detectDefaultBranch({}, noEvent, originHead("refs/remotes/upstream/main"), origin)).toBeNull();
+    expect(detectDefaultBranch({}, noEvent, originHead(null), origin)).toBeNull();
+    expect(detectDefaultBranch({}, noEvent, trunkHead, { ...origin, originIsRepo: false })).toBeNull();
+    const env = { GITLAB_CI: "true", CI_DEFAULT_BRANCH: "develop" };
+    expect(detectDefaultBranch(env, noEvent, trunkHead, { repoFullName: "", originIsRepo: true })).toBeNull();
+  });
+
+  /** Would catch: a failed read throwing out of the upload. */
+  it("answers null when a read throws", () => {
+    const boom = () => {
+      throw new Error("boom");
+    };
+    expect(detectDefaultBranch({}, noEvent, boom, origin)).toBeNull();
+    expect(detectDefaultBranch({ GITHUB_ACTIONS: "true" }, boom, trunkHead, origin)).toBeNull();
+  });
+});
+
+describe("collectGitMeta detectedDefaultBranch (real git)", () => {
+  let root: string;
+  let dir: string;
+  const git = (cwd: string, ...args: string[]): void => {
+    execFileSync("git", args, { cwd, stdio: "ignore" });
+  };
+  const eventFile = (event: unknown): string => {
+    const file = path.join(root, "event.json");
+    fs.writeFileSync(file, JSON.stringify(event));
+    return file;
+  };
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "uiverify-default-branch-"));
+    const origin = path.join(root, "acme", "web.git");
+    const seed = path.join(root, "seed");
+    fs.mkdirSync(origin, { recursive: true });
+    fs.mkdirSync(seed);
+    git(origin, "init", "-q", "--bare", "-b", "master");
+    git(seed, "init", "-q", "-b", "master");
+    git(seed, "-c", "user.email=t@t.t", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "c0");
+    git(seed, "push", "-q", origin, "master");
+    dir = path.join(root, "clone");
+    git(root, "clone", "-q", origin, dir);
+    // On a feature branch, so the default branch can't come from the checkout's own.
+    git(dir, "checkout", "-q", "-b", "feat");
+  });
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it("reads the clone's origin/HEAD, and sends no key without it", () => {
+    const meta = collectGitMeta(dir, {});
+    expect(meta).toMatchObject({ branch: "feat", repoFullName: "acme/web", detectedDefaultBranch: "master" });
+    expect(meta).not.toHaveProperty("originIsRepo");
+    git(dir, "remote", "set-head", "origin", "--delete");
+    try {
+      expect(collectGitMeta(dir, {})).not.toHaveProperty("detectedDefaultBranch");
+    } finally {
+      git(dir, "remote", "set-head", "origin", "master");
+    }
+  });
+
+  it("drops origin's answer when UIVERIFY_REPO names another repository", () => {
+    expect(collectGitMeta(dir, { UIVERIFY_REPO: "other/repo" })).not.toHaveProperty("detectedDefaultBranch");
+    expect(collectGitMeta(dir, { UIVERIFY_REPO: "Acme/Web" }).detectedDefaultBranch).toBe("master");
+  });
+
+  /** Would catch: collectGitMeta never handing detection the real event file, or falling back to git on a GitHub
+   *  run, whose repository name didn't come from origin. */
+  it("takes a GitHub Actions run's default branch from its event file", () => {
+    const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "acme/web" };
+    const named = eventFile({ repository: { full_name: "acme/web", default_branch: "trunk" } });
+    expect(collectGitMeta(dir, { ...env, GITHUB_EVENT_PATH: named }).detectedDefaultBranch).toBe("trunk");
+    expect(collectGitMeta(dir, { ...env, GITHUB_EVENT_PATH: eventFile({}) })).not.toHaveProperty("detectedDefaultBranch");
+  });
+
+  it("takes GitLab's CI_DEFAULT_BRANCH over origin/HEAD", () => {
+    const env = { GITLAB_CI: "true", CI_DEFAULT_BRANCH: "develop", CI_PROJECT_URL: "https://gitlab.com/acme/web" };
+    expect(collectGitMeta(dir, env).detectedDefaultBranch).toBe("develop");
+  });
+
+  /** Would catch: the default-branch read losing its time limit, or a git failure there failing the upload. */
+  it.skipIf(process.platform === "win32").each([
+    ["hangs", "exec sleep 30"],
+    ["fails", "echo 'fatal: broken' >&2; exit 128"],
+  ])("leaves the upload working when that one git call %s", (_how, onSymbolicRef) => {
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "uiverify-stub-git-"));
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = symbolic-ref ]; then ${onSymbolicRef}; fi\nexec "${real}" "$@"\n`, {
+      mode: 0o755,
+    });
+    const { detectedDefaultBranch, ...without } = collectGitMeta(dir, {});
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+    try {
+      const started = Date.now();
+      const meta = collectGitMeta(dir, {});
+      expect(Date.now() - started).toBeLessThan(20_000);
+      expect(detectedDefaultBranch).toBe("master");
+      expect(meta).toEqual(without);
+    } finally {
+      process.env.PATH = savedPath;
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe("parseCommitAuthor", () => {
+  const T = "a".repeat(40);
+  it("reads the author line from the commit header only", () => {
+    const object = `tree ${T}\nauthor Pat Doe <pat@example.com> 1700000000 +0100\ncommitter CI <ci@example.com> 1 +0000\n\nauthor Mallory <m@x> 1 +0000\n`;
+    expect(parseCommitAuthor(object)).toEqual({ name: "Pat Doe", email: "pat@example.com" });
+  });
+
+  it("keeps an empty name and drops an author with no email", () => {
+    expect(parseCommitAuthor(`tree ${T}\nauthor <pat@example.com> 1 -0500\n\nm`)).toEqual({ name: "", email: "pat@example.com" });
+    expect(parseCommitAuthor(`tree ${T}\nauthor Pat <> 1 +0000\n\nm`)).toBeNull();
+    expect(parseCommitAuthor(`tree ${T}\n\nm`)).toBeNull();
+  });
+});
+
+describe("ciActorFromEnv", () => {
+  const gh = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_ACTOR: "pat", GITHUB_ACTOR_ID: "42" };
+
+  const noEvent = (): unknown => {
+    throw new Error("the payload is read only on a workflow_run");
+  };
+  const triggeredBy = (event: string) => (): unknown => ({ workflow_run: { event } });
+
+  it("reads the actor of a GitHub Actions run", () => {
+    expect(ciActorFromEnv(gh, noEvent)).toEqual({ id: "42", login: "pat" });
+    expect(ciActorFromEnv({ ...gh, GITHUB_EVENT_NAME: "workflow_run" }, triggeredBy("pull_request"))).toEqual({ id: "42", login: "pat" });
+  });
+
+  /** Would catch: a workflow_run chained from a nightly run inheriting its actor, the last person to edit the cron,
+   *  directly or through another workflow_run whose own trigger the payload doesn't name. */
+  it("sends no actor on a workflow_run an automated run or another workflow_run triggered, or whose payload can't be read", () => {
+    const chained = { ...gh, GITHUB_EVENT_NAME: "workflow_run" };
+    expect(ciActorFromEnv(chained, triggeredBy("schedule"))).toBeNull();
+    expect(ciActorFromEnv(chained, triggeredBy("repository_dispatch"))).toBeNull();
+    expect(ciActorFromEnv(chained, triggeredBy("workflow_run"))).toBeNull();
+    expect(ciActorFromEnv(chained, () => ({ workflow_run: {} }))).toBeNull();
+    expect(ciActorFromEnv(chained, () => null)).toBeNull();
+  });
+
+  /** Would catch: the automated-event exclusion dropped, so the last person to edit the cron (or the owner of the
+   *  token a scheduler dispatches with) owns every nightly build. */
+  it("sends no actor on a scheduled or dispatched run, off GitHub Actions, or without a usable id", () => {
+    expect(ciActorFromEnv({ ...gh, GITHUB_EVENT_NAME: "schedule" }, noEvent)).toBeNull();
+    expect(ciActorFromEnv({ ...gh, GITHUB_EVENT_NAME: "repository_dispatch" }, noEvent)).toBeNull();
+    expect(ciActorFromEnv({ ...gh, GITHUB_ACTIONS: undefined }, noEvent)).toBeNull();
+    expect(ciActorFromEnv({ ...gh, GITHUB_ACTOR_ID: undefined }, noEvent)).toBeNull();
+    expect(ciActorFromEnv({ ...gh, GITHUB_ACTOR_ID: "pat" }, noEvent)).toBeNull();
+    expect(ciActorFromEnv({ ...gh, GITHUB_ACTOR: "" }, noEvent)).toBeNull();
+  });
+
+  /** Would catch: a GitHub Enterprise Server's own user ids sent as if they were github.com's. */
+  it("sends no actor from a GitHub Enterprise Server", () => {
+    expect(ciActorFromEnv({ ...gh, GITHUB_SERVER_URL: "https://github.com" }, noEvent)).toEqual({ id: "42", login: "pat" });
+    expect(ciActorFromEnv({ ...gh, GITHUB_SERVER_URL: "https://ghe.acme.example" }, noEvent)).toBeNull();
+  });
+});
+
+describe("prAuthorFromCi", () => {
+  const gh = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request" };
+  const event = (user: unknown, number = 7) => (): unknown => ({ pull_request: { number, user } });
+
+  it("reads the PR's author from the event payload", () => {
+    expect(prAuthorFromCi(gh, 7, event({ id: 42, login: "pat" }))).toEqual({ id: "42", login: "pat" });
+  });
+
+  /** Would catch: the payload's PR number not compared with the PR the build reports. */
+  it("sends nothing for another PR's payload, off a PR, off GitHub Actions, or for a malformed user", () => {
+    expect(prAuthorFromCi(gh, 8, event({ id: 42, login: "pat" }))).toBeNull();
+    expect(prAuthorFromCi(gh, null, event({ id: 42, login: "pat" }))).toBeNull();
+    expect(prAuthorFromCi({}, 7, event({ id: 42, login: "pat" }))).toBeNull();
+    expect(prAuthorFromCi(gh, 7, event({ id: "42", login: "pat" }))).toBeNull();
+    expect(prAuthorFromCi(gh, 7, event({ id: 1.5, login: "pat" }))).toBeNull();
+    expect(prAuthorFromCi(gh, 7, event({ id: 42 }))).toBeNull();
+    expect(prAuthorFromCi(gh, 7, event(null))).toBeNull();
+    expect(prAuthorFromCi(gh, 7, () => null)).toBeNull();
+    expect(prAuthorFromCi({ ...gh, GITHUB_SERVER_URL: "https://ghe.acme.example" }, 7, event({ id: 42, login: "pat" }))).toBeNull();
+  });
+});
+
+// Each commit has its own author, so the test can tell which one was read: B is the base tip, H the PR head,
+// M a merge of H into B (GitHub's test merge, or another CI's), P a push to main. Every env but the off-CI test's
+// is a CI run (`CI`, or Azure Pipelines' `TF_BUILD`, which `isCi` also reads).
+describe("collectGitMeta author, CI actor and PR author (real git)", () => {
+  let root: string;
+  let dir: string;
+  let eventFile: string;
+  let B: string;
+  let H: string;
+  let M: string;
+  const g = (cwd: string, ...args: string[]): string => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const as = (name: string, email: string): string[] => ["-c", `user.name=${name}`, "-c", `user.email=${email}`];
+  const at = (cwd: string, sha: string, env: NodeJS.ProcessEnv) => {
+    g(cwd, "checkout", "-q", "--detach", sha);
+    return collectGitMeta(cwd, env);
+  };
+  const pat = { name: "Pat Head", email: "pat@example.com" };
+  const actor = { CI: "true", GITHUB_ACTOR: "sam", GITHUB_ACTOR_ID: "11" };
+  const pr = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+    GITHUB_ACTIONS: "true",
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REF: "refs/pull/7/merge",
+    GITHUB_HEAD_REF: "feat",
+    GITHUB_SHA: M,
+    GITHUB_EVENT_PATH: eventFile,
+    ...actor,
+    ...over,
+  });
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "uiverify-author-"));
+    dir = path.join(root, "src");
+    fs.mkdirSync(dir);
+    g(dir, "init", "-q", "-b", "main");
+    g(dir, ...as("Fork Point", "fork@example.com"), "commit", "--allow-empty", "-q", "-m", "fork point");
+    g(dir, "checkout", "-q", "-b", "feat");
+    g(dir, ...as(pat.name, pat.email), "commit", "--allow-empty", "-q", "-m", "pr head");
+    H = g(dir, "rev-parse", "HEAD");
+    g(dir, "checkout", "-q", "main");
+    g(dir, ...as("Base Tip", "base@example.com"), "commit", "--allow-empty", "-q", "-m", "base tip");
+    B = g(dir, "rev-parse", "HEAD");
+    g(dir, ...as("Merger", "merge@example.com"), "merge", "-q", "--no-ff", "-m", "test merge", "feat");
+    M = g(dir, "rev-parse", "HEAD");
+    g(dir, ...as("Pusher", "push@example.com"), "commit", "--allow-empty", "-q", "-m", "push");
+    g(dir, "tag", "test-merge", M);
+    g(root, "-c", "advice.detachedHead=false", "clone", "-q", "--depth=1", "--branch", "test-merge", `file://${dir}`, "shallow");
+    eventFile = path.join(root, "event.json");
+    fs.writeFileSync(eventFile, JSON.stringify({ pull_request: { number: 7, head: { sha: H }, user: { id: 22, login: "pat" } } }));
+  });
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it("a push build sends the HEAD commit's author and the actor", () => {
+    g(dir, "checkout", "-q", "main");
+    const meta = collectGitMeta(dir, { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", ...actor });
+    expect(meta.author).toEqual({ name: "Pusher", email: "push@example.com" });
+    expect(meta.ciActor).toEqual({ id: "11", login: "sam" });
+    expect(meta.prAuthor).toBeUndefined();
+  });
+
+  /** Would catch: the author read from HEAD (GitHub's test merge) instead of the proven PR head. */
+  it("a pull request run with full history sends the head commit's author, not the merge commit's", () => {
+    const meta = at(dir, M, pr());
+    expect(meta.prHeadSha).toBe(H);
+    expect(meta.author).toEqual(pat);
+    expect(meta.prAuthor).toEqual({ id: "22", login: "pat" });
+    expect(meta.ciActor).toEqual({ id: "11", login: "sam" });
+  });
+
+  /** Would catch: a proven head missing from the checkout failing the collection, or taking the PR author and
+   *  the actor down with it. */
+  it("a shallow pull request checkout sends no author and still sends the PR author and the actor", () => {
+    const meta = at(path.join(root, "shallow"), M, pr());
+    expect(meta.prHeadSha).toBe(H);
+    expect(meta.author).toBeUndefined();
+    expect(meta.prAuthor).toEqual({ id: "22", login: "pat" });
+    expect(meta.ciActor).toEqual({ id: "11", login: "sam" });
+  });
+
+  it("a scheduled run sends no actor", () => {
+    g(dir, "checkout", "-q", "main");
+    const meta = collectGitMeta(dir, { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "schedule", GITHUB_REF: "refs/heads/main", ...actor });
+    expect(meta.ciActor).toBeUndefined();
+    expect(meta.author).toEqual({ name: "Pusher", email: "push@example.com" });
+  });
+
+  /** Would catch: falling back to HEAD on a GitHub pull request run whose head is unproven: here the default
+   *  pull_request_target checkout, the base tip someone else wrote. */
+  it("a GitHub pull request run with no proven head sends no author", () => {
+    const target = pr({ GITHUB_EVENT_NAME: "pull_request_target", GITHUB_REF: "refs/heads/main", GITHUB_SHA: B, PR_NUMBER: "7" });
+    const meta = at(dir, B, target);
+    expect(meta.prHeadSha).toBeNull();
+    expect(meta.author).toBeUndefined();
+    expect(meta.prAuthor).toEqual({ id: "22", login: "pat" });
+  });
+
+  /** Would catch: another CI's merge of the PR with its target read as the commit under test. */
+  it("on another CI's pull request run, a merge it can't prove sends no author, and a proven head sends its author", () => {
+    const bitbucket = (commit: string): NodeJS.ProcessEnv => ({ CI: "true", BITBUCKET_PR_ID: "3", BITBUCKET_COMMIT: commit, BITBUCKET_BRANCH: "feat" });
+    expect(at(dir, M, bitbucket("f".repeat(40))).author).toBeUndefined();
+    expect(at(dir, M, bitbucket(H)).author).toEqual(pat);
+    expect(at(dir, H, bitbucket(H)).author).toEqual(pat);
+  });
+
+  /** Would catch: the merge check keyed on a PR number, which Azure Pipelines, GitLab and Jenkins never give the
+   *  CLI, so their merge of a PR with its target goes out as the author. */
+  it("off GitHub Actions, a merge commit sends no author even when nothing names a pull request", () => {
+    const azure = { TF_BUILD: "True", BRANCH: "feat" };
+    expect(at(dir, M, azure).prNumber).toBeNull();
+    expect(at(dir, M, azure).author).toBeUndefined();
+    expect(at(dir, H, azure).author).toEqual(pat);
+  });
+
+  /** Would catch: the merge check skipped on GitHub Actions events other than pull_request, which still check out
+   *  GitHub's test merge (`refs/pull/N/merge`) on a pull request review or a comment-triggered run. */
+  it("on GitHub Actions, a merge commit outside a pull_request run sends no author", () => {
+    const review = { ...actor, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request_review", GITHUB_REF: "refs/pull/7/merge", GITHUB_SHA: M, BRANCH: "feat" };
+    expect(at(dir, M, review).prNumber).toBe(7);
+    expect(at(dir, M, review).author).toBeUndefined();
+    expect(at(dir, M, { ...actor, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", GITHUB_SHA: M }).author).toBeUndefined();
+  });
+
+  /** Would catch: collectGitMeta handing ciActorFromEnv a reader that never sees the real event file, so every
+   *  workflow_run upload (the fork recipe's included) sends no actor, or a scheduled chain sends the cron's editor. */
+  it("on a workflow_run, sends the actor only when the triggering run wasn't scheduled", () => {
+    const run = (event: string): NodeJS.ProcessEnv => {
+      const file = path.join(root, `workflow-run-${event}.json`);
+      fs.writeFileSync(file, JSON.stringify({ workflow_run: { event } }));
+      return { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_run", GITHUB_REF: "refs/heads/main", GITHUB_EVENT_PATH: file, BRANCH: "feat", ...actor };
+    };
+    expect(at(dir, H, run("pull_request")).ciActor).toEqual({ id: "11", login: "sam" });
+    expect(at(dir, H, run("schedule")).ciActor).toBeUndefined();
+  });
+
+  /** Would catch: an upload from a laptop naming the checked-out commit's author, who may be a colleague under
+   *  the uploader's own uncommitted edits. */
+  it("off CI, sends no author and no GitHub accounts", () => {
+    const meta = at(dir, H, { BRANCH: "feat" });
+    expect(meta.author).toBeUndefined();
+    expect(meta.ciActor).toBeUndefined();
+    expect(meta.prAuthor).toBeUndefined();
   });
 });

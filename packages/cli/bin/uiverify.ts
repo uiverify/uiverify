@@ -12,7 +12,7 @@ import {
   failedTestsLine,
   readArchiveProducer,
 } from "../src/bundle";
-import { CLI_VERSION, type CaptureShape, httpIngestClient } from "../src/client";
+import { CLI_VERSION, type CaptureShape, httpIngestClient, runFailureText } from "../src/client";
 import { openBrowser } from "../src/browser";
 import { type CredentialStore, credentialStore, credentialsPath, platformKeyStore } from "../src/credentials";
 import { exitCodeFor, previewExitCodeFor } from "../src/exit";
@@ -363,7 +363,7 @@ async function resolveCommon(rest: string[], spec: ParseSpec, cmdName: "upload" 
     // A refusal that carries no report (a local dirty auto-accept) sends none: its file names stay on the machine.
     const unreported = stage === "done" || (error instanceof RefusalError && error.report === null);
     const failure = unreported ? null : () => classifyFailure(stage, error, sanitize, { signedIn: credentialKind === "login" });
-    softFail(error instanceof Error ? error.message : String(error), failure);
+    softFail(runFailureText(error, { ci: isCi(process.env), apiUrl }), failure);
   }
 
   // Unknown, malformed, or a boolean given a value. Exits 2 unconditionally (not through softFail): a

@@ -19,7 +19,7 @@ import {
   sendReport,
 } from "./failure-report";
 import { RefusalError } from "./refusal";
-import { HttpStatusError } from "./retry";
+import { HttpStatusError, StorageUnreachableError } from "./retry";
 
 const posix = { repoRoot: "/work/app", home: "/Users/jane" };
 
@@ -167,6 +167,11 @@ describe("classifyFailure", () => {
   it("reports fetch's own network failure with its cause code", () => {
     const err = new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }) });
     expect(classifyFailure("register", err, same, key)).toEqual({ stage: "register", errorClass: "network", message: "fetch failed (ENOTFOUND)" });
+  });
+
+  it("reports a bundle upload that never reached storage as the same network failure", () => {
+    const err = new StorageUnreachableError("bucket.s3.us-west-2.amazonaws.com", "ECONNREFUSED");
+    expect(classifyFailure("upload", err, same, key)).toEqual({ stage: "upload", errorClass: "network", message: "fetch failed (ECONNREFUSED)" });
   });
 
   it("doesn't call any other TypeError a network failure", () => {

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { Credential } from "./auth";
 import type { ClientDeltaEntry } from "./git";
 import { NOT_SIGNED_IN } from "./login";
-import { HttpStatusError, withRetry } from "./retry";
+import { HttpStatusError, StorageUnreachableError, endpointOf, fetchFailureCode, isFetchFailure, withRetry } from "./retry";
 import { z } from "zod";
 import pkg from "../package.json";
 
@@ -197,6 +197,8 @@ export interface RegisterBody {
   repoHost?: string | null;
   /** `owner/repo` of the checkout's `upstream` remote, when it has one. */
   upstreamRepoFullName?: string;
+  /** The default branch of the `repoFullName` repository, as CI or `origin/HEAD` names it; absent when neither does. */
+  detectedDefaultBranch?: string;
   /** `--project` verbatim (`slug` or `team/slug`): which project a signed-in upload goes to. Sent with a key
    *  too, and the server refuses one that doesn't name the key's project. */
   project?: string;
@@ -220,6 +222,26 @@ export interface RegisterBody {
   /** The facts of the CI push this build is the tip of, sent only when the CI env proves they describe this
    *  commit on the reported branch (`pushFactsFromCi`). */
   push?: PushFacts;
+  /** Who wrote the commit under test (`commitAuthorFromGit`), so the server can tell whose build it is. Absent off
+   *  CI, on a preview, on a GitHub pull request run with no proven head, and for a merge commit other than a
+   *  proven PR head. */
+  author?: CommitAuthor;
+  /** The github.com account that started this GitHub Actions run; absent when it is whoever set up an automation
+   *  (a schedule, a `repository_dispatch`) rather than the person behind this run (`ciActorFromEnv`). */
+  ciActor?: GitHubAccount;
+  /** The github.com author of the pull request this GitHub Actions run is for, from the event payload. */
+  prAuthor?: GitHubAccount;
+}
+
+export interface CommitAuthor {
+  name: string;
+  email: string;
+}
+
+export interface GitHubAccount {
+  /** GitHub's numeric user id, as decimal digits. */
+  id: string;
+  login: string;
 }
 
 export interface PushFacts {
@@ -285,6 +307,18 @@ function httpError(label: string, status: number, body: string, fromUiVerify = t
     // Not JSON - fall through to the raw status line below.
   }
   return new HttpStatusError(status, body ? `${label} -> ${status}: ${body}` : `${label} -> ${status}`, label, null);
+}
+
+const OUTBOUND_ALLOWLIST_DOCS_URL =
+  "https://uiverify.ai/docs/troubleshooting#why-does-the-upload-fail-on-a-ci-runner-with-an-outbound-allowlist";
+
+/** What a failed run prints for `error`. On a CI runner, a bundle upload that never reached storage gets the hosts to
+ *  allow: register reached the API moments earlier, so the usual cause is the runner's outbound allowlist. */
+export function runFailureText(error: unknown, opts: { ci: boolean; apiUrl: string }): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!(error instanceof StorageUnreachableError) || !opts.ci) return message;
+  const hosts = URL.canParse(opts.apiUrl) ? `${error.endpoint} as well as ${endpointOf(new URL(opts.apiUrl))}` : error.endpoint;
+  return `${message}. If this runner limits outbound traffic (a firewall, a proxy, or harden-runner's egress-policy: block), allow ${hosts}: ${OUTBOUND_ALLOWLIST_DOCS_URL}`;
 }
 
 /**
@@ -354,16 +388,21 @@ export function httpIngestClient(apiUrl: string, credential: Credential): Ingest
     },
     async upload(uploadUrl, tgzPath) {
       const bytes = new Uint8Array(fs.readFileSync(tgzPath));
-      await withRetry({ label: "bundle upload" }, async (signal) => {
-        const res = await fetch(uploadUrl, {
-          method: "PUT",
-          headers: { "content-type": "application/gzip" },
-          body: bytes,
-          signal,
+      try {
+        await withRetry({ label: "bundle upload" }, async (signal) => {
+          const res = await fetch(uploadUrl, {
+            method: "PUT",
+            headers: { "content-type": "application/gzip" },
+            body: bytes,
+            signal,
+          });
+          // The PUT goes to the storage host (or a proxy in front of it), so its error text is never ours.
+          if (!res.ok) throw httpError("bundle upload", res.status, await res.text(), false);
         });
-        // The PUT goes to the storage host (or a proxy in front of it), so its error text is never ours.
-        if (!res.ok) throw httpError("bundle upload", res.status, await res.text(), false);
-      });
+      } catch (e) {
+        if (isFetchFailure(e)) throw new StorageUnreachableError(endpointOf(new URL(uploadUrl)), fetchFailureCode(e));
+        throw e;
+      }
     },
     async markUploaded(buildId, body) {
       await authorized("markUploaded", (headers, signal) =>

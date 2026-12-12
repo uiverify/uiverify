@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { redact } from "./redact";
 
 /**
@@ -14,6 +15,34 @@ export class HttpStatusError extends Error {
     readonly serverError: string | null,
   ) {
     super(message);
+  }
+}
+
+/** undici's own "fetch failed", which always carries the underlying socket/DNS/TLS error as `cause`; any other
+ *  `TypeError` is a bug, not the network. */
+export function isFetchFailure(err: unknown): err is TypeError {
+  return err instanceof TypeError && err.message === "fetch failed" && err.cause !== undefined;
+}
+
+/** The socket error code under a {@link isFetchFailure} (`ECONNREFUSED`), or null when it has none. */
+export function fetchFailureCode(err: TypeError): string | null {
+  const cause = z.object({ code: z.string().regex(/^[A-Z0-9_]{1,64}$/) }).safeParse(err.cause);
+  return cause.success ? cause.data.code : null;
+}
+
+/** `host:port` of `url`, with the scheme's default port spelled out: the form an outbound allowlist takes. */
+export function endpointOf(url: URL): string {
+  return `${url.hostname}:${url.port || (url.protocol === "http:" ? "80" : "443")}`;
+}
+
+/** The bundle's signed upload never reached the storage host. Carries the endpoint, never the signed URL: its query
+ *  string is the credential. */
+export class StorageUnreachableError extends Error {
+  constructor(
+    readonly endpoint: string,
+    readonly code: string | null,
+  ) {
+    super(`couldn't reach UI Verify's storage at ${endpoint}${code ? ` (${code})` : ""}`);
   }
 }
 
