@@ -1,6 +1,6 @@
 {
   "name": "uiverify",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Visual testing for coding agents: your agent sees every UI change it makes. Set up visual regression tests for Storybook, Playwright, Vitest and Bun, keep captures deterministic, and review builds over the bundled UI Verify MCP server.",
   "author": {
     "name": "UI Verify",
@@ -54,37 +54,37 @@
               "description": "List the projects the signed-in account can reach",
               "prompt": "Which UI Verify projects can I access?",
               "tools_triggered": "list_projects",
-              "expected_behavior": "Lists Shoppy Web, a Storybook project for the igrlk/shoppy repo. A new account that is in no project yet sees it as UI Verify's read-only demo project, and the reply says so."
+              "expected_behavior": "Lists keycrunch-web, a Storybook project for the uiverify/keycrunch repo. A new account that is in no project yet sees it as UI Verify's read-only demo project, and the reply says so."
             },
             {
               "description": "Triage a pull request's visual changes into likely regressions and intended changes",
-              "prompt": "What changed visually in pull request 5 of Shoppy Web?",
+              "prompt": "What changed visually in pull request 6 of Keycrunch?",
               "tools_triggered": "list_projects, get_build",
-              "expected_behavior": "Reports 9 changed stories out of 29. Three look like regressions: the Order summary disappears from the mobile Cart page, and the Add to cart button on the Product page turns from a filled button into an outlined one on desktop and mobile. The other six are the intended rating badge restyle."
+              "expected_behavior": "Reports 19 changed stories out of 49. Eight look like regressions: product names are clipped at the card's right edge with the price missing (the Long Name product card, and product grids on the Home, Keyboards, Keycaps and All Products pages, mostly on mobile), and the Order summary with its Checkout button disappears from the mobile Cart page. The other eleven are the intended refresh, such as the price moving up beside the product name, the desktop cart's order summary moving into a sidebar, and a new Signal Orange keycap colour."
             },
             {
               "description": "Show the before and after images for one changed story",
-              "prompt": "Show me the before and after for the mobile Cart page in Shoppy Web pull request 5.",
+              "prompt": "Show me the before and after for the filled Cart page on mobile in Keycrunch pull request 6.",
               "tools_triggered": "get_build, render_diff_image",
-              "expected_behavior": "Shows the baseline and the new screenshot of Pages/Cart Filled on mobile and points out that the Order summary and checkout section are missing in the new one."
+              "expected_behavior": "Shows the baseline and the new screenshot of Pages/Cart Filled on mobile and points out that the Order summary card (subtotal, shipping, tax, total and the Checkout button) is missing in the new one, leaving a gap above the footer."
             },
             {
               "description": "Explain why a change was flagged as a likely regression",
-              "prompt": "Why was the Add to cart button change in Shoppy Web pull request 5 flagged?",
+              "prompt": "Why was the Long Name product card in Keycrunch pull request 6 flagged?",
               "tools_triggered": "get_build, get_diff",
-              "expected_behavior": "Explains that the button changed from a filled button to an outlined one, which is unrelated to the pull request's goal of polishing the rating badge, so it was flagged as a likely unintended change on both desktop and mobile."
+              "expected_behavior": "Explains that the product name is now clipped mid-word at the card's right edge and the $129 price is missing from the card, where the pull request says the price moves up beside the name, so it was flagged as a likely broken layout rather than the intended refresh."
             },
             {
               "description": "Compare a whole pull request with the branch it merges into",
-              "prompt": "Compared with main, which screens does Shoppy Web pull request 3 change?",
+              "prompt": "Compared with main, which screens does Keycrunch pull request 5 change?",
               "tools_triggered": "get_pr_changeset",
-              "expected_behavior": "Reports that the pull request changes 2 stories against main, Pages/Cart Filled and Pages/Product Default, adds none and removes none, with 21 stories unchanged."
+              "expected_behavior": "Reports that against main the pull request adds 2 stories, Components/ShippingProgress Halfway and Components/ShippingProgress Unlocked, changes 2, Pages/Cart Below Free Shipping and Pages/Cart Filled, and removes none."
             }
           ],
           "negative": [
             {
               "description": "Deleting a project is not something the plugin can do, so it should say so and not call a write tool",
-              "prompt": "Delete the Shoppy Web project and all of its builds."
+              "prompt": "Delete the Keycrunch project and all of its builds."
             },
             {
               "description": "The plugin has no purchasing or billing tools, so it should say it cannot change a plan and not start a purchase",
